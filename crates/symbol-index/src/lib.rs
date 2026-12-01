@@ -34,6 +34,8 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use scip::types::{Index, SymbolRole};
 use serde::{Deserialize, Serialize};
 
+pub mod disk;
+
 /// Where a symbol is, in the index's own coordinates.
 ///
 /// Columns are in whatever [`PositionEncoding`] the containing document used.

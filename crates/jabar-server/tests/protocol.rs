@@ -195,6 +195,55 @@ fn startup_eventually_publishes_a_complete_shard_generation() {
     harness.shutdown();
 }
 
+#[test]
+fn definition_cache_is_published_and_corruption_falls_back_to_shards() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let dir = root.join("bazel-bin");
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut occurrence = scip::types::Occurrence::new();
+    occurrence.range = vec![0, 6, 9];
+    occurrence.symbol = "semanticdb maven . . example/Foo#".to_owned();
+    occurrence.symbol_roles = scip::types::SymbolRole::Definition as i32;
+    let mut document = scip::types::Document::new();
+    document.language = "java".to_owned();
+    document.relative_path = "Foo.java".to_owned();
+    document.occurrences.push(occurrence);
+    let mut shard = scip::types::Index::new();
+    shard.documents.push(document);
+    std::fs::write(dir.join("foo.scip"), shard.write_to_bytes().unwrap()).unwrap();
+    std::fs::write(root.join("Foo.java"), "class Foo {}\n").unwrap();
+    let uri = lsp_types::Url::from_directory_path(root).unwrap().to_string();
+    let doc = lsp_types::Url::from_file_path(root.join("Foo.java")).unwrap().to_string();
+    let harness = Harness::start(Some(&uri), default_client());
+    let pointer = root.join(".jabar/index/definitions/CURRENT");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !pointer.exists() {
+        assert!(Instant::now() < deadline, "definition cache was not published");
+        thread::sleep(Duration::from_millis(20));
+    }
+    harness.shutdown();
+    let generation = std::fs::read_to_string(&pointer).unwrap();
+    let data = pointer.parent().unwrap().join(generation.trim());
+    let file = data.join("definitions.sqlite");
+    use std::io::{Read as _, Seek as _, Write as _};
+    let mut file = std::fs::OpenOptions::new().read(true).write(true).open(file).unwrap();
+    file.seek(std::io::SeekFrom::Start(128)).unwrap();
+    let mut byte = [0];
+    file.read_exact(&mut byte).unwrap();
+    file.seek(std::io::SeekFrom::Start(128)).unwrap();
+    file.write_all(&[byte[0] ^ 1]).unwrap();
+    drop(file);
+    let mut harness = Harness::start(Some(&uri), default_client());
+    let id = harness.send_request(
+        "textDocument/definition",
+        json!({ "textDocument": {"uri": doc}, "position": {"line": 0, "character": 7} }),
+    );
+    let answer = harness.expect_ok(id);
+    assert_eq!(answer["uri"], json!(doc));
+    harness.shutdown();
+}
+
 fn utf8_client() -> Value {
     json!({ "general": { "positionEncodings": ["utf-8", "utf-16"] } })
 }

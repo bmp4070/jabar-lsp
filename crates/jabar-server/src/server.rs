@@ -205,6 +205,16 @@ struct StartupResult {
     outcome: StartupOutcome,
 }
 
+struct EarlyDefinitionResult {
+    revision: u64,
+    hit: Option<index_cache::DefinitionHit>,
+}
+
+struct DefinitionWriteResult {
+    ticket: u64,
+    success: bool,
+}
+
 fn startup_watch_dir(discovered: &Discovered) -> Option<&str> {
     // Cache-managed Bazel generations use bounded periodic reconciliation.
     // Recursively watching bazel-bin would walk millions of unrelated outputs.
@@ -614,6 +624,12 @@ pub struct Server {
     startup_running: bool,
     startup_state: &'static str,
     startup_error: Option<String>,
+    early_definition_tx: Sender<EarlyDefinitionResult>,
+    early_definition_rx: Receiver<EarlyDefinitionResult>,
+    early_definitions: Option<index_cache::DefinitionHit>,
+    definition_write_scheduled: bool,
+    definition_write_tx: Sender<DefinitionWriteResult>,
+    definition_write_rx: Receiver<DefinitionWriteResult>,
     /// Index-dependent requests received while the initial index is loading.
     pending_startup_requests: Vec<Request>,
     telemetry: Telemetry,
@@ -627,6 +643,8 @@ impl Server {
             return;
         };
         let config = self.config.clone();
+        let early_root = root.clone();
+        let early_config = config.clone();
         self.schedule_startup_work(move || {
             let mut discovered = discover_index(&root, &config);
             if discovered.is_none() && config.index.auto {
@@ -655,6 +673,25 @@ impl Server {
             }
             Ok(StartupOutcome::Loaded { discovered: Box::new(discovered), watcher })
         });
+        if self.startup_running {
+            let revision = self.refresh_revision;
+            let tx = self.early_definition_tx.clone();
+            std::thread::spawn(move || {
+                let hit = bazel_index_dir(&early_root, &early_config).and_then(|dir| {
+                    let root = Path::new(early_root.as_str());
+                    let dir = Path::new(dir.as_str());
+                    let key = CacheKey::new(root, dir, &early_config).ok()?;
+                    match index_cache::load_definitions(root, dir, &key) {
+                        Ok(hit) => hit,
+                        Err(err) => {
+                            tracing::warn!(%err, "early definition cache unavailable");
+                            None
+                        }
+                    }
+                });
+                let _ = tx.send(EarlyDefinitionResult { revision, hit });
+            });
+        }
     }
 
     fn schedule_startup_work(
@@ -704,6 +741,7 @@ impl Server {
     }
 
     fn on_startup_result(&mut self, result: StartupResult) {
+        self.early_definitions = None;
         if !self.startup_running || result.revision != self.refresh_revision {
             if self.startup_running {
                 self.startup_running = false;
@@ -746,6 +784,32 @@ impl Server {
         self.finish_startup_requests();
     }
 
+    fn on_early_definition_result(&mut self, result: EarlyDefinitionResult) {
+        if !self.startup_running
+            || result.revision != self.refresh_revision
+            || self.index.is_some()
+            || self.refresh_again
+            || self.provenance_stale
+            || self.refresh_intent == RefreshIntent::AwaitingBuild
+        {
+            return;
+        }
+        let Some(hit) = result.hit else { return };
+        let Some(root) = self.workspace_root.as_ref() else { return };
+        if !hit.key.still_current(Path::new(root.as_str()), &hit.dir) {
+            return;
+        }
+        self.early_definitions = Some(hit);
+        let pending = std::mem::take(&mut self.pending_startup_requests);
+        for request in pending {
+            if request.method == lsp_types::request::GotoDefinition::METHOD {
+                self.on_request(request);
+            } else {
+                self.pending_startup_requests.push(request);
+            }
+        }
+    }
+
     fn retire_startup_outcome(&self, outcome: StartupOutcome) {
         if let StartupOutcome::Loaded { discovered, .. } = outcome {
             self.retire_index(Arc::new(discovered.index));
@@ -769,6 +833,8 @@ impl Server {
         let (refresh_tx, refresh_rx) = crossbeam_channel::unbounded();
         let (explicit_load_tx, explicit_load_rx) = crossbeam_channel::unbounded();
         let (startup_tx, startup_rx) = crossbeam_channel::bounded(1);
+        let (early_definition_tx, early_definition_rx) = crossbeam_channel::bounded(1);
+        let (definition_write_tx, definition_write_rx) = crossbeam_channel::unbounded();
         let (retire_tx, retire_rx): (Sender<RetiredIndex>, Receiver<RetiredIndex>) =
             crossbeam_channel::unbounded();
         std::thread::spawn(move || {
@@ -831,6 +897,12 @@ impl Server {
             startup_running: false,
             startup_state: "unavailable",
             startup_error: None,
+            early_definition_tx,
+            early_definition_rx,
+            early_definitions: None,
+            definition_write_scheduled: false,
+            definition_write_tx,
+            definition_write_rx,
             pending_startup_requests: Vec::new(),
             config: Config::default(),
             overlay: Overlay::new(),
@@ -903,6 +975,16 @@ impl Server {
                     }
                     continue;
                 },
+                recv(self.early_definition_rx) -> result => {
+                    if let Ok(result) = result { self.on_early_definition_result(result); }
+                    continue;
+                },
+                recv(self.definition_write_rx) -> result => {
+                    if let Ok(result) = result && result.ticket == self.cache_epoch.load(Ordering::SeqCst) && !result.success {
+                        self.definition_write_scheduled = false;
+                    }
+                    continue;
+                },
                 recv(refresh_tick) -> _ => {
                     self.on_refresh_tick();
                     continue;
@@ -932,6 +1014,7 @@ impl Server {
                         tracing::info!("client requested shutdown");
                         self.cancel_explicit_load("server is shutting down");
                         self.cancel_startup();
+                        self.early_definitions = None;
                         self.shutdown_requested = true;
                         self.finish_startup_requests();
                         self.send(Response::new_ok(request.id, ()).into());
@@ -978,6 +1061,7 @@ impl Server {
     fn on_file_change(&mut self, change: Change) {
         match change {
             Change::Index => {
+                self.early_definitions = None;
                 tracing::info!("shards changed on disk; scheduling an index reload");
                 let force =
                     self.refresh_intent == RefreshIntent::AwaitingBuild || self.index.is_none();
@@ -985,6 +1069,7 @@ impl Server {
                 self.schedule_index_refresh(true, force);
             }
             Change::Workspace => {
+                self.early_definitions = None;
                 // A branch switch invalidates the index without necessarily
                 // rewriting any shard: the shards on disk now describe the old
                 // tree. Nothing can be reloaded that would be right, so the
@@ -1002,6 +1087,7 @@ impl Server {
                 self.notify_index_stale();
             }
             Change::WatcherError => {
+                self.early_definitions = None;
                 tracing::warn!("watcher may have dropped events; validating the current index");
                 if self.refresh_intent == RefreshIntent::AwaitingBuild {
                     return;
@@ -1117,6 +1203,7 @@ impl Server {
                     self.update_provenance(provenance);
                     self.shards_verified = true;
                     self.refresh_intent = RefreshIntent::Idle;
+                    self.schedule_definition_cache_write();
                 }
                 Ok(RefreshWork::Unchanged { provenance }) => {
                     self.update_provenance(provenance);
@@ -1148,11 +1235,13 @@ impl Server {
                     self.index_shards = Some(shards.clone());
                     self.update_provenance(provenance);
                     self.shards_verified = true;
+                    self.definition_write_scheduled = false;
                     self.refresh_intent = RefreshIntent::Idle;
                     if let Some(cache) = &mut self.cache {
                         cache.shards = shards;
                         self.cache_hit = false;
                         self.write_cache_async();
+                        self.schedule_definition_cache_write();
                     }
                     crate::bench::finish(
                         "reload.swap",
@@ -1261,12 +1350,20 @@ impl Server {
     }
 
     fn on_request(&mut self, request: Request) {
+        if request.method == lsp_types::request::GotoDefinition::METHOD
+            && let (Some(hit), Some(root)) = (&self.early_definitions, &self.workspace_root)
+            && !hit.key.still_current(Path::new(root.as_str()), &hit.dir)
+        {
+            self.early_definitions = None;
+        }
         // Keep the event loop responsive while an initial index is loading.
         // Bound the queue so a noisy client cannot consume unbounded memory.
         if !self.shutdown_requested
             && self.startup_running
             && self.index.is_none()
             && is_index_query(&request.method)
+            && !(request.method == lsp_types::request::GotoDefinition::METHOD
+                && self.early_definitions.is_some())
         {
             if self.pending_startup_requests.len() < 128 {
                 self.pending_startup_requests.push(request);
@@ -1320,6 +1417,11 @@ impl Server {
             return;
         }
 
+        let retry = (self.startup_running
+            && self.index.is_none()
+            && self.early_definitions.is_some()
+            && request.method == lsp_types::request::GotoDefinition::METHOD)
+            .then(|| request.clone());
         // A handler that unwinds must not take the session with it, and the
         // client is still owed a response.
         let outcome = std::panic::catch_unwind(AssertUnwindSafe(|| self.dispatch(request)));
@@ -1327,6 +1429,15 @@ impl Server {
         let response = match outcome {
             Ok(Ok(value)) => Response::new_ok(id, value),
             Ok(Err(err)) => {
+                if err.retry_when_full
+                    && self.pending_startup_requests.len() < 128
+                    && let Some(request) = retry
+                {
+                    tracing::warn!(%err, "early definition cache failed; waiting for the full index");
+                    self.early_definitions = None;
+                    self.pending_startup_requests.push(request);
+                    return;
+                }
                 tracing::warn!(%err, "request failed");
                 Response::new_err(id, err.code as i32, err.message)
             }
@@ -1445,7 +1556,38 @@ impl Server {
             self.schedule_index_refresh(false, false);
         } else if self.cache.is_some() {
             self.write_cache_async();
+            if self.shards_verified {
+                self.schedule_definition_cache_write();
+            }
         }
+    }
+
+    /// Build once per verified generation off the event loop. A subsequent
+    /// process can use it while the complete index is still being restored.
+    fn schedule_definition_cache_write(&mut self) {
+        if self.definition_write_scheduled || !self.shards_verified {
+            return;
+        }
+        let (Some(cache), Some(index)) = (self.cache.clone(), self.index.clone()) else { return };
+        self.definition_write_scheduled = true;
+        let epoch = self.cache_epoch.clone();
+        let ticket = epoch.load(Ordering::SeqCst);
+        let tx = self.definition_write_tx.clone();
+        std::thread::spawn(move || {
+            let result = index_cache::store_definitions(
+                &cache.root,
+                &cache.dir,
+                &cache.key,
+                &cache.shards,
+                &index,
+                || epoch.load(Ordering::SeqCst) == ticket,
+            );
+            match &result {
+                Ok(()) => tracing::info!("definition cache published"),
+                Err(err) => tracing::debug!(%err, "definition cache was not published"),
+            }
+            let _ = tx.send(DefinitionWriteResult { ticket, success: result.is_ok() });
+        });
     }
 
     fn replace_index(&mut self, index: Arc<SymbolIndex>) {
@@ -1822,6 +1964,66 @@ impl Server {
 
         let mut guard = self.telemetry.start(telemetry::Op::GoToDefinition);
         guard.at_revision(self.vfs.revision().as_u64());
+
+        if self.index.is_none() {
+            let Some(hit) = self.early_definitions.as_ref() else {
+                return Err(self.refuse(&mut guard, &doc.text_document.uri));
+            };
+            let Some(root) = self.workspace_root.as_ref() else {
+                return Err(self.refuse(&mut guard, &doc.text_document.uri));
+            };
+            let relative = uri::vfs_path(&doc.text_document.uri)
+                .ok()
+                .and_then(|p| {
+                    let abs = p.as_real()?;
+                    Some(abs.strip_prefix(root)?.as_str().to_owned())
+                })
+                .ok_or_else(|| {
+                    RequestError::new(
+                        ErrorCode::InvalidParams,
+                        "document is not inside the workspace".to_owned(),
+                    )
+                })?;
+            self.require_current_document(&mut guard, &relative, root)?;
+            let position =
+                crate::line_index::LinePosition::new(doc.position.line, doc.position.character);
+            let read = file_reader(&self.documents, root);
+            let result = handlers::goto_definition_disk(
+                &hit.index,
+                &relative,
+                position,
+                root,
+                self.encoding,
+                &read,
+            )
+            .map_err(|err| {
+                guard.mark_failed(telemetry::Failure::Io);
+                RequestError {
+                    code: ErrorCode::RequestFailed,
+                    message: format!("definition cache read failed: {err}"),
+                    retry_when_full: true,
+                }
+            })?;
+            return match result {
+                Some(found) => {
+                    guard.finish(telemetry::Outcome::answered(found.locations.len()));
+                    let response = if found.locations.len() == 1 {
+                        lsp_types::GotoDefinitionResponse::Scalar(
+                            found.locations.into_iter().next().unwrap(),
+                        )
+                    } else {
+                        lsp_types::GotoDefinitionResponse::Array(found.locations)
+                    };
+                    Ok(serde_json::to_value(response)?)
+                }
+                None => {
+                    guard.finish(telemetry::Outcome::Empty {
+                        reason: telemetry::EmptyReason::NoMatch,
+                    });
+                    Ok(serde_json::Value::Null)
+                }
+            };
+        }
 
         let Some((index, root, relative)) = self.resolve_query(&doc.text_document.uri) else {
             let err = self.refuse(&mut guard, &doc.text_document.uri);
@@ -2408,6 +2610,7 @@ impl Server {
                 PositionEncoding::Utf16 => "utf-16",
             },
             index_loaded: self.index.is_some(),
+            definition_index_loaded: self.early_definitions.is_some(),
             index_loading: self.startup_running
                 || self.refresh_running
                 || self.explicit_load_running,
@@ -2472,6 +2675,9 @@ pub struct Status {
     pub build_graph_available: bool,
     pub position_encoding: &'static str,
     pub index_loaded: bool,
+    /// A checked definition cache is available before the full index; newly
+    /// added shards remain unverified until full reconciliation completes.
+    pub definition_index_loaded: bool,
     pub index_loading: bool,
     pub startup_state: &'static str,
     pub startup_error: Option<String>,
@@ -2528,6 +2734,95 @@ mod startup_cache_tests {
         let (connection, _client) = Connection::memory();
         let root = AbsPathBuf::try_from(root.to_str().expect("UTF-8 test path")).unwrap();
         Server::new(connection.sender, PositionEncoding::Utf16, Some(root))
+    }
+
+    #[test]
+    fn queued_definition_uses_verified_early_cache_and_refuses_dirty_file() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let dir = root.join("bazel-bin");
+        std::fs::create_dir(&dir).unwrap();
+        let source = root.join("Foo.java");
+        std::fs::write(&source, "class Foo {}\n").unwrap();
+        let mut occurrence = scip::types::Occurrence::new();
+        occurrence.symbol = "java Foo#".into();
+        occurrence.range = vec![0, 6, 9];
+        occurrence.symbol_roles = scip::types::SymbolRole::Definition as i32;
+        let mut doc = scip::types::Document::new();
+        doc.relative_path = "Foo.java".into();
+        doc.occurrences.push(occurrence);
+        let mut shard = scip::types::Index::new();
+        shard.documents.push(doc);
+        let mut index = SymbolIndex::default();
+        assert!(index.add_shard(&shard.write_to_bytes().unwrap(), "fixture"));
+        let key = CacheKey::new(root, &dir, &Config::default()).unwrap();
+        index_cache::store_definitions(root, &dir, &key, &[], &index, || true).unwrap();
+        let hit = index_cache::load_definitions(root, &dir, &key).unwrap().unwrap();
+        let (connection, client) = Connection::memory();
+        let abs = AbsPathBuf::try_from(root.to_str().unwrap()).unwrap();
+        let mut server = Server::new(connection.sender, PositionEncoding::Utf16, Some(abs));
+        server.startup_running = true;
+        server.refresh_revision = 7;
+        server.refresh_again = true;
+        let superseded = index_cache::load_definitions(root, &dir, &key).unwrap().unwrap();
+        server.on_early_definition_result(EarlyDefinitionResult {
+            revision: 7,
+            hit: Some(superseded),
+        });
+        assert!(server.early_definitions.is_none());
+        server.refresh_again = false;
+        let source_uri = lsp_types::Url::from_file_path(&source).unwrap();
+        let params = serde_json::json!({"textDocument":{"uri":source_uri},"position":{"line":0,"character":7}});
+        server.on_request(Request::new(
+            RequestId::from(1),
+            "textDocument/definition".into(),
+            params.clone(),
+        ));
+        assert!(client.receiver.try_recv().is_err());
+        server.on_early_definition_result(EarlyDefinitionResult { revision: 7, hit: Some(hit) });
+        let Message::Response(answer) = client.receiver.try_recv().unwrap() else { panic!() };
+        assert!(answer.error.is_none());
+        assert_eq!(answer.result.unwrap()["uri"], source_uri.as_str());
+        assert!(server.index.is_none());
+        assert!(server.status().definition_index_loaded);
+
+        server
+            .stale_documents
+            .insert(VfsPath::Real(AbsPathBuf::try_from(source.to_str().unwrap()).unwrap()));
+        server.on_request(Request::new(
+            RequestId::from(2),
+            "textDocument/definition".into(),
+            params,
+        ));
+        let Message::Response(answer) = client.receiver.try_recv().unwrap() else { panic!() };
+        assert_eq!(answer.error.unwrap().code, ErrorCode::ContentModified as i32);
+
+        {
+            server.stale_documents.clear();
+            let cache = root.join(".jabar/index/definitions");
+            let generation = std::fs::read_to_string(cache.join("CURRENT")).unwrap();
+            let connection = rusqlite::Connection::open(
+                cache.join(generation.trim()).join("definitions.sqlite"),
+            )
+            .unwrap();
+            connection.execute_batch("DROP TABLE files").unwrap();
+            drop(connection);
+            let params = serde_json::json!({"textDocument":{"uri":source_uri},"position":{"line":0,"character":7}});
+            server.on_request(Request::new(
+                RequestId::from(3),
+                "textDocument/definition".into(),
+                params,
+            ));
+            assert!(server.early_definitions.is_none());
+            assert!(client.receiver.try_recv().is_err());
+            assert_eq!(server.pending_startup_requests.len(), 1);
+            server.index = Some(Arc::new(index));
+            server.startup_running = false;
+            server.finish_startup_requests();
+            let Message::Response(answer) = client.receiver.try_recv().unwrap() else { panic!() };
+            assert!(answer.error.is_none());
+            assert_eq!(answer.result.unwrap()["uri"], source_uri.as_str());
+        }
     }
 
     #[test]
@@ -3246,11 +3541,12 @@ fn file_reader<'a>(
 struct RequestError {
     code: ErrorCode,
     message: String,
+    retry_when_full: bool,
 }
 
 impl RequestError {
     fn new(code: ErrorCode, message: String) -> RequestError {
-        RequestError { code, message }
+        RequestError { code, message, retry_when_full: false }
     }
 }
 

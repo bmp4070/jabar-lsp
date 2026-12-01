@@ -37,6 +37,30 @@ ignored by the target workspace. Each complete generation contains:
 The cache root also contains `CURRENT`, an atomically replaced pointer to the
 published generation.
 
+A separate cache at `.jabar/index/definitions/` stores a SQLite definition
+index. After a full index is loaded and its shards verified, Jabar builds this
+cache in the background. On a later startup it verifies the SQLite SHA-256,
+workspace/configuration identity, HEAD, and metadata for previously recorded
+shards in a separate worker. It does not detect newly added shards until the
+background full-tree reconciliation. Once checked, it can answer
+`textDocument/definition` while the full index still loads. `jabar/status.definitionIndexLoaded` reports that narrow
+availability; `indexLoaded` continues to mean the full index is available.
+The initial build consumes additional disk space and CPU. Cache validation reads the entire SQLite file and stats recorded shard files;
+it does not establish that the shards match uncommitted or otherwise unbuilt
+source changes.
+The early result has the same unverified-shard limitation as a full snapshot
+cache hit; `shardsVerified` stays false until the full reconciliation finishes.
+Missing, known-stale, unreadable, or corrupt definition caches fall back to the
+normal full-index startup. Other indexed operations continue to wait for it.
+
+In one macOS arm64 Core smoke test with 10,377 shards, the first definition
+cache was published 329 seconds after process start and occupied approximately
+15 GiB. A subsequent session answered a definition request after 29.1 seconds,
+while the full index was still loading. The cache checked its recorded shard
+files, but the full shard-tree reconciliation had not completed. This is a
+single run, not a startup guarantee; full-file hashing and I/O contention still
+make the fast path substantial on this corpus.
+
 Write a generation in a temporary directory, flush it, then publish `CURRENT`
 last. On a crash, the previous complete generation stays usable. Reject corrupt
 or incompatible files and mismatched workspace, output base, configuration, or
@@ -63,8 +87,10 @@ current.
 1. Reply to `initialize`, then use one startup worker to resolve Bazel output,
    inspect `CURRENT`, validate metadata, and load `index.bin`. A cache miss uses
    shard discovery on that worker. `jabar/status` exposes `indexLoading`,
-   `startupState`, and `startupError`. Queries before readiness return
-   `RequestFailed` with `IndexNotReady`; they do not return empty results.
+   `startupState`, and `startupError`. Index-dependent requests arriving during
+   startup wait for an available generation, subject to the bounded queue and
+   client timeout. Definition requests can use the checked SQLite cache first;
+   if no usable index is found, requests fail rather than return empty results.
 2. Cached sessions now avoid the recursive `bazel-bin` watch and use bounded
    periodic reconciliation. Add a watch on a small build-published manifest or
    generation pointer, or an explicit refresh trigger, to reduce detection
