@@ -56,6 +56,11 @@ All nine operations the tool exposes are served: `workspaceSymbol`,
 `goToDefinition`, `findReferences`, `hover`, `documentSymbol`,
 `goToImplementation`, `prepareCallHierarchy`, `incomingCalls`, `outgoingCalls`.
 
+On a large workspace, loading the index can take time after Claude starts.
+Jabar holds navigation requests received during initial loading and answers
+them when the index is ready. The first request still waits for loading and can
+time out if the client has a shorter timeout.
+
 ## If nothing works
 
 The most likely cause is no index, which is indistinguishable from a broken
