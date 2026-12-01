@@ -125,3 +125,10 @@ format decision. Cache misses still scan and decode serially inside the startup
 worker. Version 2 has initial representative-monolith measurements; the required
 repetitions, refresh workloads, normalized query-response comparison,
 source-build freshness, indexing coverage, and CI distribution work remain open.
+
+The current cache version is 4. It invalidates snapshots produced before the
+loader supported SCIP's typed occurrence and enclosing ranges, which scip-java
+0.13.1 emits. Older loaders could silently omit those occurrences. The loader
+now prefers typed ranges and falls back to legacy packed ranges; a rejected
+snapshot is rebuilt from the original shards. The v2 measurements above remain
+historical and have not been rerun for v4.
