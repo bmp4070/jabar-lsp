@@ -48,6 +48,31 @@ pub struct Range {
 }
 
 impl Range {
+    /// Typed ranges take precedence over the legacy packed fields in SCIP.
+    fn of_occurrence(occ: &scip::types::Occurrence) -> Option<Range> {
+        if occ.has_single_line_range() {
+            let r = occ.single_line_range();
+            Self::from_scip(&[r.line, r.start_character, r.end_character])
+        } else if occ.has_multi_line_range() {
+            let r = occ.multi_line_range();
+            Self::from_scip(&[r.start_line, r.start_character, r.end_line, r.end_character])
+        } else {
+            Self::from_scip(&occ.range)
+        }
+    }
+
+    fn enclosing(occ: &scip::types::Occurrence) -> Option<Range> {
+        if occ.has_single_line_enclosing_range() {
+            let r = occ.single_line_enclosing_range();
+            Self::from_scip(&[r.line, r.start_character, r.end_character])
+        } else if occ.has_multi_line_enclosing_range() {
+            let r = occ.multi_line_enclosing_range();
+            Self::from_scip(&[r.start_line, r.start_character, r.end_line, r.end_character])
+        } else {
+            Self::from_scip(&occ.enclosing_range)
+        }
+    }
+
     /// Reads SCIP's packed range encoding.
     ///
     /// Three elements mean a single-line range and four mean a multi-line one;
@@ -464,7 +489,7 @@ impl SymbolIndex {
             }
 
             for occ in &doc.occurrences {
-                let Some(range) = Range::from_scip(&occ.range) else {
+                let Some(range) = Range::of_occurrence(occ) else {
                     tracing::debug!(origin, symbol = %occ.symbol, "unreadable range; skipping");
                     continue;
                 };
@@ -512,7 +537,7 @@ impl SymbolIndex {
                             .unwrap_or_default(),
                         // Carried by the occurrence, not the symbol: the same
                         // symbol can be declared in more than one place.
-                        enclosing: Range::from_scip(&occ.enclosing_range),
+                        enclosing: Range::enclosing(occ),
                     });
                 } else {
                     let path_id = match reference_path_id {
@@ -1090,6 +1115,91 @@ mod tests {
         );
         assert_eq!(Range::from_scip(&[1, 2]), None, "too short to be a range");
         assert_eq!(Range::from_scip(&[]), None);
+    }
+
+    #[test]
+    fn typed_range_shards_preserve_navigation_and_enclosing_spans() {
+        let symbol = "scip-java maven . . example/Foo#call().";
+        let mut definition = scip::types::Occurrence::new();
+        definition.symbol = symbol.into();
+        definition.symbol_roles = SymbolRole::Definition as i32;
+        definition.set_single_line_range(scip::types::SingleLineRange {
+            line: 2,
+            start_character: 4,
+            end_character: 8,
+            ..Default::default()
+        });
+        definition.set_multi_line_enclosing_range(scip::types::MultiLineRange {
+            start_line: 1,
+            start_character: 0,
+            end_line: 6,
+            end_character: 1,
+            ..Default::default()
+        });
+        let mut reference = scip::types::Occurrence::new();
+        reference.symbol = symbol.into();
+        reference.set_multi_line_range(scip::types::MultiLineRange {
+            start_line: 4,
+            start_character: 2,
+            end_line: 4,
+            end_character: 6,
+            ..Default::default()
+        });
+        let mut info = scip::types::SymbolInformation::new();
+        info.symbol = symbol.into();
+        info.display_name = "call".into();
+        info.kind = scip::types::symbol_information::Kind::Method.into();
+        let mut doc = scip::types::Document::new();
+        doc.relative_path = "src/Foo.java".into();
+        doc.symbols.push(info);
+        doc.occurrences = vec![definition, reference];
+        let mut shard = Index::new();
+        shard.documents.push(doc);
+        let mut index = SymbolIndex::default();
+        assert!(index.add_shard(&shard.write_to_bytes().unwrap(), "typed.scip"));
+        assert_eq!(index.definition_count(), 1);
+        assert_eq!(index.reference_count(), 1);
+        assert_eq!(index.symbol_at("src/Foo.java", 2, 5), Some(symbol));
+        assert_eq!(index.symbol_at("src/Foo.java", 4, 3), Some(symbol));
+        let reference = index.references(symbol).next().unwrap();
+        assert_eq!(
+            index.enclosing_callable(reference.path, reference.range).unwrap().symbol,
+            symbol
+        );
+        assert_eq!(
+            index.definition(symbol).unwrap().enclosing,
+            Some(Range { start_line: 1, start_col: 0, end_line: 6, end_col: 1 })
+        );
+    }
+
+    #[test]
+    fn typed_ranges_override_legacy_fields_and_legacy_remains_supported() {
+        let mut occ = scip::types::Occurrence::new();
+        occ.range = vec![1, 2, 3];
+        occ.enclosing_range = vec![0, 0, 8, 0];
+        assert_eq!(Range::of_occurrence(&occ), Range::from_scip(&occ.range));
+        assert_eq!(Range::enclosing(&occ), Range::from_scip(&occ.enclosing_range));
+        occ.set_multi_line_range(scip::types::MultiLineRange {
+            start_line: 3,
+            start_character: 2,
+            end_line: 4,
+            end_character: 5,
+            ..Default::default()
+        });
+        occ.set_single_line_enclosing_range(scip::types::SingleLineRange {
+            line: 7,
+            start_character: 0,
+            end_character: 20,
+            ..Default::default()
+        });
+        assert_eq!(
+            Range::of_occurrence(&occ),
+            Some(Range { start_line: 3, start_col: 2, end_line: 4, end_col: 5 })
+        );
+        assert_eq!(
+            Range::enclosing(&occ),
+            Some(Range { start_line: 7, start_col: 0, end_line: 7, end_col: 20 })
+        );
     }
 
     #[test]

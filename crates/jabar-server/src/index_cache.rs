@@ -17,7 +17,8 @@ use symbol_index::{ShardMetadata, SymbolIndex};
 
 use crate::config::Config;
 
-const VERSION: u32 = 3;
+// Rebuild older snapshots, which could silently omit typed-range occurrences.
+const VERSION: u32 = 4;
 const MAGIC: &[u8; 8] = b"JABARIDX";
 static NEXT_GENERATION: AtomicU64 = AtomicU64::new(0);
 
