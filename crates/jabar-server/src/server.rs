@@ -60,6 +60,21 @@ pub const REFERENCES_REQUEST: &str = "jabar/references";
 /// is how an index gets in.
 pub const LOAD_INDEX_REQUEST: &str = "jabar/loadIndex";
 
+fn is_index_query(method: &str) -> bool {
+    matches!(
+        method,
+        "workspace/symbol"
+            | "textDocument/definition"
+            | "textDocument/references"
+            | "jabar/references"
+            | "textDocument/hover"
+            | "textDocument/implementation"
+            | "textDocument/prepareCallHierarchy"
+            | "callHierarchy/incomingCalls"
+            | "callHierarchy/outgoingCalls"
+    )
+}
+
 /// Performs the `initialize` handshake and runs until the client disconnects.
 pub fn run_server(connection: Connection) -> anyhow::Result<()> {
     let (id, params) = connection.initialize_start().context("initialize handshake failed")?;
@@ -599,6 +614,8 @@ pub struct Server {
     startup_running: bool,
     startup_state: &'static str,
     startup_error: Option<String>,
+    /// Index-dependent requests received while the initial index is loading.
+    pending_startup_requests: Vec<Request>,
     telemetry: Telemetry,
     shutdown_requested: bool,
 }
@@ -693,6 +710,7 @@ impl Server {
                 self.startup_state = "superseded";
             }
             self.retire_startup_outcome(result.outcome);
+            self.finish_startup_requests();
             return;
         }
         self.startup_running = false;
@@ -725,6 +743,7 @@ impl Server {
             }
         }
         self.schedule_queued_refresh();
+        self.finish_startup_requests();
     }
 
     fn retire_startup_outcome(&self, outcome: StartupOutcome) {
@@ -812,6 +831,7 @@ impl Server {
             startup_running: false,
             startup_state: "unavailable",
             startup_error: None,
+            pending_startup_requests: Vec::new(),
             config: Config::default(),
             overlay: Overlay::new(),
             supports_progress: false,
@@ -913,6 +933,7 @@ impl Server {
                         self.cancel_explicit_load("server is shutting down");
                         self.cancel_startup();
                         self.shutdown_requested = true;
+                        self.finish_startup_requests();
                         self.send(Response::new_ok(request.id, ()).into());
                         continue;
                     }
@@ -1240,6 +1261,27 @@ impl Server {
     }
 
     fn on_request(&mut self, request: Request) {
+        // Keep the event loop responsive while an initial index is loading.
+        // Bound the queue so a noisy client cannot consume unbounded memory.
+        if !self.shutdown_requested
+            && self.startup_running
+            && self.index.is_none()
+            && is_index_query(&request.method)
+        {
+            if self.pending_startup_requests.len() < 128 {
+                self.pending_startup_requests.push(request);
+            } else {
+                self.send(
+                    Response::new_err(
+                        request.id,
+                        ErrorCode::RequestFailed as i32,
+                        "too many requests waiting for the index".to_owned(),
+                    )
+                    .into(),
+                );
+            }
+            return;
+        }
         let id = request.id.clone();
 
         if request.method == LOAD_INDEX_REQUEST {
@@ -1298,6 +1340,12 @@ impl Server {
             }
         };
         self.send(response.into());
+    }
+
+    fn finish_startup_requests(&mut self) {
+        for request in std::mem::take(&mut self.pending_startup_requests) {
+            self.on_request(request);
+        }
     }
 
     fn dispatch(&mut self, request: Request) -> Result<serde_json::Value, RequestError> {
@@ -2199,6 +2247,23 @@ impl Server {
         };
 
         let method = notification.method.clone();
+        if method == "$/cancelRequest" {
+            if let Some(id) = notification.params.get("id")
+                && let Ok(id) = serde_json::from_value::<RequestId>(id.clone())
+                && let Some(pos) = self.pending_startup_requests.iter().position(|r| r.id == id)
+            {
+                self.pending_startup_requests.remove(pos);
+                self.send(
+                    Response::new_err(
+                        id,
+                        ErrorCode::RequestCanceled as i32,
+                        "request cancelled while waiting for the index".to_owned(),
+                    )
+                    .into(),
+                );
+            }
+            return;
+        }
         let handled = std::panic::catch_unwind(AssertUnwindSafe(|| {
             match method.as_str() {
                 DidOpenTextDocument::METHOD => self
@@ -2463,6 +2528,58 @@ mod startup_cache_tests {
         let (connection, _client) = Connection::memory();
         let root = AbsPathBuf::try_from(root.to_str().expect("UTF-8 test path")).unwrap();
         Server::new(connection.sender, PositionEncoding::Utf16, Some(root))
+    }
+
+    #[test]
+    fn startup_queries_wait_then_receive_a_result_or_failure() {
+        let temp = tempfile::tempdir().unwrap();
+        let (connection, client) = Connection::memory();
+        let root = AbsPathBuf::try_from(temp.path().to_str().unwrap()).unwrap();
+        let mut server = Server::new(connection.sender, PositionEncoding::Utf16, Some(root));
+        server.startup_running = true;
+        server.on_request(Request::new(
+            RequestId::from(1),
+            "workspace/symbol".into(),
+            serde_json::json!({"query":"Foo"}),
+        ));
+        assert!(client.receiver.try_recv().is_err());
+        server.index = Some(Arc::new(test_index()));
+        server.startup_running = false;
+        server.finish_startup_requests();
+        let Message::Response(response) = client.receiver.try_recv().unwrap() else { panic!() };
+        assert_eq!(response.id, RequestId::from(1));
+        assert!(!response.result.unwrap().as_array().unwrap().is_empty());
+
+        server.index = None;
+        server.startup_running = true;
+        server.on_request(Request::new(
+            RequestId::from(2),
+            "workspace/symbol".into(),
+            serde_json::json!({"query":"Foo"}),
+        ));
+        server.startup_running = false;
+        server.finish_startup_requests();
+        let Message::Response(response) = client.receiver.try_recv().unwrap() else { panic!() };
+        assert!(response.error.unwrap().message.contains("no symbol index"));
+    }
+
+    #[test]
+    fn queued_startup_request_can_be_cancelled() {
+        let (connection, client) = Connection::memory();
+        let mut server = Server::new(connection.sender, PositionEncoding::Utf16, None);
+        server.startup_running = true;
+        server.on_request(Request::new(
+            RequestId::from(1),
+            "workspace/symbol".into(),
+            serde_json::json!({"query":"Foo"}),
+        ));
+        server.on_notification(Notification::new(
+            "$/cancelRequest".into(),
+            serde_json::json!({"id":1}),
+        ));
+        let Message::Response(response) = client.receiver.try_recv().unwrap() else { panic!() };
+        assert_eq!(response.error.unwrap().code, ErrorCode::RequestCanceled as i32);
+        assert!(server.pending_startup_requests.is_empty());
     }
 
     #[test]
