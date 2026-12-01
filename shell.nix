@@ -22,7 +22,7 @@ let
 
   # scip-java is not packaged in nixpkgs, so we bootstrap it via coursier on
   # first shell entry. Pin the version here.
-  scipJavaVersion = "0.12.3";
+  scipJavaVersion = "0.13.1";
 in
 pkgs.mkShell {
   name = "jabar-dev";
@@ -53,8 +53,8 @@ pkgs.mkShell {
     if [ ! -x "$scip_java_dir/bin/scip-java" ]; then
       echo "jabar-dev: bootstrapping scip-java ${scipJavaVersion} (first run)…" >&2
       mkdir -p "$scip_java_dir/bin"
-      cs bootstrap "com.sourcegraph:scip-java_2.13:${scipJavaVersion}" \
-        -M com.sourcegraph.scip_java.ScipJava \
+      cs bootstrap "org.scip-code:scip-java:${scipJavaVersion}" \
+        -M org.scip_code.scip_java.ScipJava \
         -o "$scip_java_dir/bin/scip-java" --standalone \
         || echo "jabar-dev: scip-java bootstrap failed (offline?); auto-indexing unavailable" >&2
     fi
