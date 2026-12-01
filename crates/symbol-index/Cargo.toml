@@ -12,6 +12,7 @@ paths.workspace = true
 protobuf.workspace = true
 rustc-hash.workspace = true
 rmp-serde.workspace = true
+rusqlite.workspace = true
 scip.workspace = true
 serde.workspace = true
 tracing.workspace = true
