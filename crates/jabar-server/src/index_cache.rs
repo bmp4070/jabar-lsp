@@ -21,6 +21,8 @@ use crate::config::Config;
 
 // Rebuild older snapshots, which could silently omit typed-range occurrences.
 const VERSION: u32 = 4;
+// The compact definition database is incompatible with the original layout.
+const DEFINITION_VERSION: u32 = 5;
 const MAGIC: &[u8; 8] = b"JABARIDX";
 static NEXT_GENERATION: AtomicU64 = AtomicU64::new(0);
 
@@ -148,7 +150,10 @@ pub fn load_definitions(
     let folder = cache.join(generation);
     let manifest: DefinitionManifest =
         serde_json::from_reader(File::open(folder.join("manifest.json"))?)?;
-    if manifest.version != VERSION || manifest.key != *key || !key.still_current(root, dir) {
+    if manifest.version != DEFINITION_VERSION
+        || manifest.key != *key
+        || !key.still_current(root, dir)
+    {
         return Ok(None);
     }
     let path = folder.join(definition_data_name());
@@ -260,7 +265,7 @@ pub fn store_definitions(
             ));
         }
         let manifest = DefinitionManifest {
-            version: VERSION,
+            version: DEFINITION_VERSION,
             key: key.clone(),
             shards: shards.to_vec(),
             bytes,
@@ -592,6 +597,24 @@ mod tests {
         f.seek(SeekFrom::Start(128)).unwrap();
         f.write_all(&[byte[0] ^ 1]).unwrap();
         assert!(load_definitions(temp.path(), &dir, &key).unwrap().is_none());
+    }
+
+    #[test]
+    fn old_definition_format_is_rejected_before_reading_data() {
+        let (temp, dir, key, index) = fixture();
+        store_definitions(temp.path(), &dir, &key, &[], &index, || true).unwrap();
+        let cache = definition_cache_dir(temp.path());
+        let generation = fs::read_to_string(cache.join("CURRENT")).unwrap();
+        let dir = cache.join(generation.trim());
+        let manifest_path = dir.join("manifest.json");
+        let mut manifest: DefinitionManifest =
+            serde_json::from_reader(File::open(&manifest_path).unwrap()).unwrap();
+        manifest.version = VERSION;
+        serde_json::to_writer(File::create(manifest_path).unwrap(), &manifest).unwrap();
+        fs::remove_file(dir.join(definition_data_name())).unwrap();
+        assert!(
+            load_definitions(temp.path(), &temp.path().join("bazel-bin"), &key).unwrap().is_none()
+        );
     }
 
     #[test]

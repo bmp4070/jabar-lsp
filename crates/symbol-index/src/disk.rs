@@ -9,10 +9,10 @@ use std::path::Path;
 
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 
-use crate::{Definition, Range, SymbolIndex, covers, span_len};
+use crate::{Occurrence, PositionEncoding, Range, SymbolIndex, covers, span_len};
 
 const APPLICATION_ID: i64 = 0x4a_42_52_44; // JBRD
-const FORMAT_VERSION: i64 = 1;
+const FORMAT_VERSION: i64 = 2;
 
 /// An error opening, constructing or querying a definition index.
 #[derive(Debug)]
@@ -29,7 +29,7 @@ impl std::fmt::Display for Error {
         match self {
             Self::Io(err) => write!(f, "{err}"),
             Self::Sqlite(err) => write!(f, "{err}"),
-            Self::Codec(err) => write!(f, "invalid definition payload: {err}"),
+            Self::Codec(err) => write!(f, "invalid index payload: {err}"),
             Self::InvalidFormat => write!(f, "unsupported definition index format"),
             Self::Cancelled => write!(f, "definition index construction was cancelled"),
         }
@@ -45,6 +45,14 @@ impl From<rusqlite::Error> for Error {
     fn from(value: rusqlite::Error) -> Self {
         Self::Sqlite(value)
     }
+}
+
+/// The information needed to turn a definition into an LSP location.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct DefinitionSite {
+    pub path: String,
+    pub range: Range,
+    pub encoding: PositionEncoding,
 }
 
 /// A read-only definition index. Independent handles can be opened by separate
@@ -68,13 +76,10 @@ impl DiskDefinitionIndex {
         OpenOptions::new().write(true).create_new(true).open(path)?;
         let mut db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
         db.execute_batch("PRAGMA journal_mode=DELETE; PRAGMA synchronous=FULL;
-            CREATE TABLE files(id INTEGER PRIMARY KEY, path TEXT NOT NULL UNIQUE);
+            CREATE TABLE files(path TEXT PRIMARY KEY, occurrences BLOB NOT NULL) WITHOUT ROWID;
             CREATE TABLE symbols(id INTEGER PRIMARY KEY, symbol TEXT NOT NULL UNIQUE);
-            CREATE TABLE occurrences(file_id INTEGER NOT NULL, seq INTEGER NOT NULL,
-              sl INTEGER NOT NULL, sc INTEGER NOT NULL, el INTEGER NOT NULL, ec INTEGER NOT NULL,
-              symbol_id INTEGER NOT NULL, PRIMARY KEY(file_id,seq)) WITHOUT ROWID;
-            CREATE TABLE definitions(seq INTEGER PRIMARY KEY, symbol TEXT NOT NULL, payload BLOB NOT NULL);
-            CREATE INDEX definitions_symbol ON definitions(symbol,seq);")?;
+            CREATE TABLE definitions(symbol_id INTEGER NOT NULL, seq INTEGER NOT NULL, payload BLOB NOT NULL,
+              PRIMARY KEY(symbol_id,seq)) WITHOUT ROWID;")?;
         let tx = db.transaction()?;
         {
             let mut insert = tx.prepare_cached("INSERT INTO symbols(id,symbol) VALUES(?1,?2)")?;
@@ -86,39 +91,45 @@ impl DiskDefinitionIndex {
             }
         }
         {
-            let mut files = tx.prepare_cached("INSERT INTO files(id,path) VALUES(?1,?2)")?;
-            let mut occs =
-                tx.prepare_cached("INSERT INTO occurrences VALUES(?1,?2,?3,?4,?5,?6,?7)")?;
-            let mut written = 0usize;
-            for (file_id, (path, occurrences)) in index.occurrences.iter().enumerate() {
-                files.execute(params![file_id as i64, path])?;
-                for (seq, occ) in occurrences.iter().enumerate() {
-                    if written.is_multiple_of(10_000) && !is_current() {
-                        return Err(Error::Cancelled);
-                    }
-                    let r = occ.range;
-                    occs.execute(params![
-                        file_id as i64,
-                        seq as i64,
-                        r.start_line,
-                        r.start_col,
-                        r.end_line,
-                        r.end_col,
-                        occ.symbol
-                    ])?;
-                    written += 1;
+            let mut files =
+                tx.prepare_cached("INSERT INTO files(path,occurrences) VALUES(?1,?2)")?;
+            for (i, (path, occurrences)) in index.occurrences.iter().enumerate() {
+                if i.is_multiple_of(1000) && !is_current() {
+                    return Err(Error::Cancelled);
                 }
+                let bytes =
+                    rmp_serde::to_vec(occurrences).map_err(|e| Error::Codec(e.to_string()))?;
+                files.execute(params![path, bytes])?;
             }
         }
         {
-            let mut insert =
-                tx.prepare_cached("INSERT INTO definitions(seq,symbol,payload) VALUES(?1,?2,?3)")?;
+            let mut insert = tx.prepare_cached(
+                "INSERT INTO definitions(symbol_id,seq,payload) VALUES(?1,?2,?3)",
+            )?;
+            let mut add_symbol =
+                tx.prepare_cached("INSERT INTO symbols(id,symbol) VALUES(?1,?2)")?;
+            let mut extras = rustc_hash::FxHashMap::default();
             for (seq, def) in index.definitions.iter().enumerate() {
                 if seq.is_multiple_of(10_000) && !is_current() {
                     return Err(Error::Cancelled);
                 }
-                let payload = rmp_serde::to_vec(def).map_err(|e| Error::Codec(e.to_string()))?;
-                insert.execute(params![seq as i64, def.symbol, payload])?;
+                let id = if let Some(id) = index.symbol_ids.get(&def.symbol) {
+                    *id as i64
+                } else if let Some(id) = extras.get(&def.symbol) {
+                    *id
+                } else {
+                    let id = (index.symbol_names.len() + extras.len()) as i64;
+                    add_symbol.execute(params![id, def.symbol])?;
+                    extras.insert(def.symbol.clone(), id);
+                    id
+                };
+                let site = DefinitionSite {
+                    path: def.path.clone(),
+                    range: def.range,
+                    encoding: def.encoding,
+                };
+                let payload = rmp_serde::to_vec(&site).map_err(|e| Error::Codec(e.to_string()))?;
+                insert.execute(params![id, seq as i64, payload])?;
             }
         }
         if !is_current() {
@@ -145,47 +156,37 @@ impl DiskDefinitionIndex {
 
     /// Returns the same narrowest half-open occurrence as `SymbolIndex`.
     pub fn symbol_at(&self, path: &str, line: u32, col: u32) -> Result<Option<String>, Error> {
-        let file: Option<i64> = self
+        let bytes: Option<Vec<u8>> = self
             .db
-            .query_row("SELECT id FROM files WHERE path=?1", [path], |r| r.get(0))
+            .query_row("SELECT occurrences FROM files WHERE path=?1", [path], |r| r.get(0))
             .optional()?;
-        let Some(file) = file else { return Ok(None) };
-        let mut statement = self.db.prepare_cached(
-            "SELECT sl,sc,el,ec,symbol_id FROM occurrences WHERE file_id=?1 ORDER BY seq",
-        )?;
-        let mut rows = statement.query([file])?;
-        let mut best: Option<(Range, i64)> = None;
-        while let Some(row) = rows.next()? {
-            let range = Range {
-                start_line: row.get(0)?,
-                start_col: row.get(1)?,
-                end_line: row.get(2)?,
-                end_col: row.get(3)?,
-            };
-            if range.start_line > line {
+        let Some(bytes) = bytes else { return Ok(None) };
+        let occurrences: Vec<Occurrence> =
+            rmp_serde::from_slice(&bytes).map_err(|e| Error::Codec(e.to_string()))?;
+        let mut best: Option<Occurrence> = None;
+        for occ in occurrences {
+            if occ.range.start_line > line {
                 break;
             }
-            if covers(&range, line, col)
-                && best.as_ref().is_none_or(|(prev, _)| span_len(&range) < span_len(prev))
+            if covers(&occ.range, line, col)
+                && best.as_ref().is_none_or(|prev| span_len(&occ.range) < span_len(&prev.range))
             {
-                best = Some((range, row.get(4)?));
+                best = Some(occ);
             }
         }
         match best {
             None => Ok(None),
-            Some((_, id)) => Ok(Some(self.db.query_row(
+            Some(occ) => Ok(Some(self.db.query_row(
                 "SELECT symbol FROM symbols WHERE id=?1",
-                [id],
+                [occ.symbol],
                 |r| r.get(0),
             )?)),
         }
     }
 
     /// Returns distinct declaration sites in the original index's order.
-    pub fn definition_sites(&self, symbol: &str) -> Result<Vec<Definition>, Error> {
-        let mut stmt = self
-            .db
-            .prepare_cached("SELECT payload FROM definitions WHERE symbol=?1 ORDER BY seq")?;
+    pub fn definition_sites(&self, symbol: &str) -> Result<Vec<DefinitionSite>, Error> {
+        let mut stmt = self.db.prepare_cached("SELECT d.payload FROM definitions d JOIN symbols s ON s.id=d.symbol_id WHERE s.symbol=?1 ORDER BY d.seq")?;
         let mut rows = stmt.query([symbol])?;
         let mut defs = Vec::new();
         while let Some(row) = rows.next()? {
@@ -276,10 +277,37 @@ mod tests {
             expected.iter().map(|d| (&d.path, d.range)).collect::<Vec<_>>()
         );
         for (actual, expected) in actual.iter().zip(expected) {
-            assert_eq!(rmp_serde::to_vec(actual).unwrap(), rmp_serde::to_vec(expected).unwrap());
+            assert_eq!(actual.encoding, expected.encoding);
         }
         assert!(disk.definition_sites("missing").unwrap().is_empty());
         assert!(DiskDefinitionIndex::create_new(&path, &index, || true).is_err());
+    }
+
+    #[test]
+    fn definitions_without_occurrences_keep_distinct_symbols_and_encodings() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("index.sqlite");
+        let mut index = sample();
+        let mut a = index.definition("narrow").unwrap().clone();
+        a.symbol = "direct-a".into();
+        a.path = "src/DirectA.java".into();
+        a.encoding = PositionEncoding::Utf8;
+        index.insert(a.clone());
+        let mut b = a.clone();
+        b.symbol = "direct-b".into();
+        b.path = "src/DirectB.java".into();
+        b.encoding = PositionEncoding::Utf32;
+        index.insert(b.clone());
+        DiskDefinitionIndex::create_new(&path, &index, || true).unwrap();
+        let disk = DiskDefinitionIndex::open(&path).unwrap();
+        for def in [a, b] {
+            let sites = disk.definition_sites(&def.symbol).unwrap();
+            assert_eq!(sites.len(), 1);
+            assert_eq!(
+                (&sites[0].path, sites[0].range, sites[0].encoding),
+                (&def.path, def.range, def.encoding)
+            );
+        }
     }
 
     #[test]
