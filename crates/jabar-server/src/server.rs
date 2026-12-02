@@ -2801,9 +2801,10 @@ mod startup_cache_tests {
             server.stale_documents.clear();
             let cache = root.join(".jabar/index/definitions");
             let generation = std::fs::read_to_string(cache.join("CURRENT")).unwrap();
-            let connection = rusqlite::Connection::open(
-                cache.join(generation.trim()).join("definitions.sqlite"),
-            )
+            let connection = rusqlite::Connection::open(symbol_index::disk::piece_path(
+                &cache.join(generation.trim()).join("pieces"),
+                symbol_index::disk::bucket("Foo.java"),
+            ))
             .unwrap();
             connection.execute_batch("DROP TABLE files").unwrap();
             drop(connection);

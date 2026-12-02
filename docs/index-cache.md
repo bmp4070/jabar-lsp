@@ -39,7 +39,9 @@ published generation.
 
 A separate cache at `.jabar/index/definitions/` stores a SQLite definition
 index. After a full index is loaded and its shards verified, Jabar builds this
-cache in the background. On a later startup it verifies the SQLite SHA-256,
+cache in the background. It partitions file occurrences and definition sites
+into 16 immutable SQLite pieces using stable file and symbol keys. On a later
+startup it verifies each piece's SHA-256,
 workspace/configuration identity, HEAD, and metadata for previously recorded
 shards in a separate worker. It does not detect newly added shards until the
 background full-tree reconciliation. Once checked, it can answer
@@ -83,9 +85,47 @@ still loading. The original-format runs measured 15,895,379,968 bytes,
 are individual runs; they include full-file checksum verification, and are not
 latency guarantees.
 
-Cache publication currently still rebuilds the complete SQLite database after a
-shard change; the compact representation does not yet provide incremental
-piece reuse. Newly added shards still require the full reconciliation scan.
+When shards change, Jabar uses recorded shard footprints to identify pieces
+that could have changed. It skips fingerprinting other pieces when both shard
+sets have complete, intact provenance and the symbol intern order is unchanged.
+Missing or corrupt provenance, incomplete shard loading, or a change in symbol
+order causes a conservative full fingerprint pass. Symbol order matters because
+it can change which occurrence wins when ranges overlap, even in a file from an
+unchanged shard. The footprint is computed during a direct shard load; a full
+index snapshot does not contain it. Existing definition manifests without
+footprints remain usable and fall back to full fingerprinting on refresh.
+
+Jabar verifies the previous piece checksum before reusing that piece,
+hard-links unchanged pieces into a new staged
+generation when the filesystem permits, and copies them if hard-linking is
+unavailable. Changed pieces are rebuilt. A complete manifest is published
+atomically only after the shard set and workspace are revalidated. Readers open
+all pieces for one generation and retain their connections while it is in use.
+Older monolithic definition caches are rejected and rebuilt.
+
+This reduces the amount of definition-cache data rewritten and can skip
+serializing and fingerprinting unaffected pieces. It still traverses the merged
+index and reads reused pieces to validate them. The full in-memory index and its snapshot still rebuild
+on shard changes. Newly added shards still require the full reconciliation
+scan. The path and symbol dictionaries are now partition-local; the resulting
+cache may be larger than the previous monolithic compact format.
+
+An experimental 64-piece layout reduced the amount rebuilt for a synthetic
+change but did not improve update time in the measured runs. Jabar retains 16
+pieces while larger piece counts and representative changes are evaluated.
+
+To reproduce a backend comparison with a saved `SymbolIndex` snapshot and
+JSON-lines query corpus:
+
+```sh
+cargo run --release --locked -p symbol-index --example incremental_cache_bench -- \
+  SNAPSHOT NEW_OUTPUT_DIRECTORY QUERIES_JSONL
+```
+
+Use `--cache-header` after the query path for a Jabar `index.bin` snapshot. The
+example skips that file's header but does not validate its original manifest or
+checksum, so validate the snapshot separately before relying on the result.
+The output directory must not already exist.
 
 Write a generation in a temporary directory, flush it, then publish `CURRENT`
 last. On a crash, the previous complete generation stays usable. Reject corrupt

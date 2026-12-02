@@ -225,7 +225,7 @@ fn definition_cache_is_published_and_corruption_falls_back_to_shards() {
     harness.shutdown();
     let generation = std::fs::read_to_string(&pointer).unwrap();
     let data = pointer.parent().unwrap().join(generation.trim());
-    let file = data.join("definitions.sqlite");
+    let file = symbol_index::disk::piece_path(&data.join("pieces"), 0);
     use std::io::{Read as _, Seek as _, Write as _};
     let mut file = std::fs::OpenOptions::new().read(true).write(true).open(file).unwrap();
     file.seek(std::io::SeekFrom::Start(128)).unwrap();

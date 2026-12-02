@@ -1,20 +1,17 @@
-//! SQLite-backed definition lookup for a single, already-built index generation.
-//!
-//! This module deliberately does not publish caches or decide freshness. A
-//! caller must build into a new private staging path, validate provenance and
-//! integrity, and publish it atomically before serving it.
-
-use std::fs::OpenOptions;
+//! Immutable partitioned SQLite definition cache.
+use crate::{Occurrence, PositionEncoding, Range, SymbolIndex, covers, span_len};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::fs::{self, File};
+use std::io::Read;
 use std::path::Path;
 
-use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
+const APPLICATION_ID: i64 = 0x4a_42_52_44;
+const FORMAT_VERSION: i64 = 3;
+pub const PIECES: usize = 16;
+const _: () = assert!(PIECES > 0 && PIECES <= u16::BITS as usize);
 
-use crate::{Occurrence, PositionEncoding, Range, SymbolIndex, covers, span_len};
-
-const APPLICATION_ID: i64 = 0x4a_42_52_44; // JBRD
-const FORMAT_VERSION: i64 = 2;
-
-/// An error opening, constructing or querying a definition index.
 #[derive(Debug)]
 pub enum Error {
     Io(std::io::Error),
@@ -23,13 +20,12 @@ pub enum Error {
     InvalidFormat,
     Cancelled,
 }
-
 impl std::fmt::Display for Error {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Io(err) => write!(f, "{err}"),
-            Self::Sqlite(err) => write!(f, "{err}"),
-            Self::Codec(err) => write!(f, "invalid index payload: {err}"),
+            Self::Io(e) => write!(f, "{e}"),
+            Self::Sqlite(e) => write!(f, "{e}"),
+            Self::Codec(e) => write!(f, "invalid index payload: {e}"),
             Self::InvalidFormat => write!(f, "unsupported definition index format"),
             Self::Cancelled => write!(f, "definition index construction was cancelled"),
         }
@@ -37,185 +33,438 @@ impl std::fmt::Display for Error {
 }
 impl std::error::Error for Error {}
 impl From<std::io::Error> for Error {
-    fn from(value: std::io::Error) -> Self {
-        Self::Io(value)
+    fn from(e: std::io::Error) -> Self {
+        Self::Io(e)
     }
 }
 impl From<rusqlite::Error> for Error {
-    fn from(value: rusqlite::Error) -> Self {
-        Self::Sqlite(value)
+    fn from(e: rusqlite::Error) -> Self {
+        Self::Sqlite(e)
     }
 }
 
-/// The information needed to turn a definition into an LSP location.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DefinitionSite {
     pub path: String,
     pub range: Range,
     pub encoding: PositionEncoding,
 }
-
-/// A read-only definition index. Independent handles can be opened by separate
-/// processes; each query observes the SQLite connection's current snapshot.
-pub struct DiskDefinitionIndex {
-    db: Connection,
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PieceMetadata {
+    pub input_checksum: [u8; 32],
+    pub checksum: [u8; 32],
+    pub bytes: u64,
+}
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PieceBuildStats {
+    pub reused_pieces: usize,
+    pub skipped_fingerprints: usize,
+    pub new_piece_bytes: u64,
+    pub copied_bytes: u64,
 }
 
+#[derive(Serialize, Deserialize)]
+struct PackedFile {
+    symbols: Vec<String>,
+    occurrences: Vec<Occurrence>,
+}
+
+pub fn bucket(key: &str) -> usize {
+    usize::from(Sha256::digest(key.as_bytes())[0]) % PIECES
+}
+pub fn piece_path(root: &Path, part: usize) -> std::path::PathBuf {
+    root.join(format!("part-{part:02}.sqlite"))
+}
+fn file_hash(path: &Path, current: &impl Fn() -> bool) -> Result<(u64, [u8; 32]), Error> {
+    let mut f = File::open(path)?;
+    let size = f.metadata()?.len();
+    let mut h = Sha256::new();
+    let mut buf = vec![0; 1024 * 1024];
+    loop {
+        if !current() {
+            return Err(Error::Cancelled);
+        }
+        let n = f.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        h.update(&buf[..n]);
+    }
+    Ok((size, h.finalize().into()))
+}
+fn hash_record(hash: &mut Sha256, tag: u8, key: &str, value: &[u8]) {
+    hash.update([tag]);
+    hash.update((key.len() as u64).to_be_bytes());
+    hash.update(key.as_bytes());
+    hash.update((value.len() as u64).to_be_bytes());
+    hash.update(value);
+}
+fn encode<T: Serialize + ?Sized>(value: &T) -> Result<Vec<u8>, Error> {
+    rmp_serde::to_vec(value).map_err(|e| Error::Codec(e.to_string()))
+}
+fn packed_file(
+    index: &SymbolIndex,
+    occurrences: &[Occurrence],
+    current: &impl Fn() -> bool,
+) -> Result<Vec<u8>, Error> {
+    let mut ids = rustc_hash::FxHashMap::<u32, u32>::default();
+    let mut symbols = Vec::new();
+    let mut packed = Vec::with_capacity(occurrences.len());
+    for (i, o) in occurrences.iter().enumerate() {
+        if i.is_multiple_of(10_000) && !current() {
+            return Err(Error::Cancelled);
+        }
+        let local = if let Some(&id) = ids.get(&o.symbol) {
+            id
+        } else {
+            let name = index.symbol_names.get(o.symbol as usize).ok_or(Error::InvalidFormat)?;
+            let id = u32::try_from(symbols.len()).map_err(|_| Error::InvalidFormat)?;
+            ids.insert(o.symbol, id);
+            symbols.push(name.clone());
+            id
+        };
+        packed.push(Occurrence { range: o.range, symbol: local });
+    }
+    encode(&PackedFile { symbols, occurrences: packed })
+}
+fn create_piece(
+    path: &Path,
+    files: &[(String, Vec<u8>)],
+    defs: &[(String, Vec<u8>)],
+    current: &impl Fn() -> bool,
+) -> Result<(), Error> {
+    let mut db = Connection::open_with_flags(
+        path,
+        OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_CREATE,
+    )?;
+    db.execute_batch("PRAGMA journal_mode=DELETE; PRAGMA synchronous=FULL; CREATE TABLE files(path TEXT PRIMARY KEY,payload BLOB NOT NULL) WITHOUT ROWID; CREATE TABLE definitions(symbol TEXT PRIMARY KEY,payload BLOB NOT NULL) WITHOUT ROWID;")?;
+    let tx = db.transaction()?;
+    {
+        let mut insert = tx.prepare_cached("INSERT INTO files VALUES(?1,?2)")?;
+        for (i, (path, bytes)) in files.iter().enumerate() {
+            if i.is_multiple_of(1000) && !current() {
+                return Err(Error::Cancelled);
+            }
+            insert.execute(params![path, bytes])?;
+        }
+    }
+    {
+        let mut insert = tx.prepare_cached("INSERT INTO definitions VALUES(?1,?2)")?;
+        for (i, (symbol, bytes)) in defs.iter().enumerate() {
+            if i.is_multiple_of(10000) && !current() {
+                return Err(Error::Cancelled);
+            }
+            insert.execute(params![symbol, bytes])?;
+        }
+    }
+    if !current() {
+        return Err(Error::Cancelled);
+    }
+    tx.pragma_update(None, "application_id", APPLICATION_ID)?;
+    tx.pragma_update(None, "user_version", FORMAT_VERSION)?;
+    tx.commit()?;
+    db.close().map_err(|(_, e)| Error::Sqlite(e))?;
+    File::open(path)?.sync_all()?;
+    Ok(())
+}
+
+/// Conservative bucket union for shards added, removed, or changed.
+///
+/// The caller must validate that both footprint lists cover the complete shard
+/// sets and that symbol intern order is identical before using this mask to
+/// skip data. Otherwise, equal-range tie ordering can change in other buckets.
+pub fn affected_shard_buckets(old: &[crate::ShardFootprint], new: &[crate::ShardFootprint]) -> u16 {
+    use std::collections::HashMap;
+    let old_by_path: HashMap<_, _> = old.iter().map(|item| (&item.shard.path, item)).collect();
+    let new_by_path: HashMap<_, _> = new.iter().map(|item| (&item.shard.path, item)).collect();
+    let mut affected = 0u16;
+    for item in old {
+        match new_by_path.get(&item.shard.path) {
+            Some(next) if next.shard == item.shard => {}
+            Some(next) => affected |= item.bucket_mask | next.bucket_mask,
+            None => affected |= item.bucket_mask,
+        }
+    }
+    for item in new {
+        if !old_by_path.contains_key(&item.shard.path) {
+            affected |= item.bucket_mask;
+        }
+    }
+    affected
+}
+
+/// Identifies the exact intern order used to break equal-range ties.
+pub fn symbol_order_checksum(
+    index: &SymbolIndex,
+    current: impl Fn() -> bool,
+) -> Result<[u8; 32], Error> {
+    let mut hash = Sha256::new();
+    hash.update(b"jabar-symbol-order-v1");
+    for (i, symbol) in index.symbol_names.iter().enumerate() {
+        if i.is_multiple_of(10_000) && !current() {
+            return Err(Error::Cancelled);
+        }
+        hash.update((symbol.len() as u64).to_be_bytes());
+        hash.update(symbol.as_bytes());
+    }
+    Ok(hash.finalize().into())
+}
+
+fn reuse_piece(
+    source: &Path,
+    dest: &Path,
+    metadata: &PieceMetadata,
+    current: &impl Fn() -> bool,
+) -> Result<Option<u64>, Error> {
+    match file_hash(source, current) {
+        Ok((bytes, checksum)) if bytes == metadata.bytes && checksum == metadata.checksum => {
+            if fs::hard_link(source, dest).is_ok() {
+                Ok(Some(0))
+            } else {
+                let bytes = fs::copy(source, dest)?;
+                File::open(dest)?.sync_all()?;
+                Ok(Some(bytes))
+            }
+        }
+        Err(Error::Cancelled) => Err(Error::Cancelled),
+        _ => Ok(None),
+    }
+}
+
+pub struct DiskDefinitionIndex {
+    db: Vec<Connection>,
+}
 impl DiskDefinitionIndex {
-    /// Builds at a path that must not already exist. On failure the caller owns
-    /// the unfinished file and any SQLite journal in its staging directory.
-    /// The callback allows generation cancellation during large writes.
+    /// Builds a new immutable generation. Reuses matching, checksum-verified
+    /// pieces from a previous generation via hard links, falling back to copy.
+    pub fn create_with_reuse(
+        path: &Path,
+        index: &SymbolIndex,
+        previous: Option<(&Path, &[PieceMetadata])>,
+        current: impl Fn() -> bool,
+    ) -> Result<Vec<PieceMetadata>, Error> {
+        Self::create_with_reuse_affected(path, index, previous, None, current)
+            .map(|(pieces, _)| pieces)
+    }
+
+    /// `affected` is a conservative bucket mask proved from complete shard
+    /// footprints and identical symbol ordering. `None` fingerprints all data.
+    pub fn create_with_reuse_affected(
+        path: &Path,
+        index: &SymbolIndex,
+        previous: Option<(&Path, &[PieceMetadata])>,
+        affected: Option<u16>,
+        current: impl Fn() -> bool,
+    ) -> Result<(Vec<PieceMetadata>, PieceBuildStats), Error> {
+        if !current() {
+            return Err(Error::Cancelled);
+        }
+        fs::create_dir(path)?;
+        let mut pre_reused = vec![None; PIECES];
+        let mut reused_pieces = 0usize;
+        let mut copied_bytes = 0u64;
+        if let (Some(mask), Some((base, metadata))) = (affected, previous) {
+            for (part, slot) in pre_reused.iter_mut().enumerate() {
+                if mask & (1u16 << part) != 0 {
+                    continue;
+                }
+                let Some(piece) = metadata.get(part) else {
+                    continue;
+                };
+                if let Some(copied) =
+                    reuse_piece(&piece_path(base, part), &piece_path(path, part), piece, &current)?
+                {
+                    copied_bytes += copied;
+                    reused_pieces += 1;
+                    *slot = Some(piece.clone());
+                }
+            }
+        }
+        let mut files: Vec<Vec<&String>> = (0..PIECES).map(|_| Vec::new()).collect();
+        let mut defs: Vec<Vec<&String>> = (0..PIECES).map(|_| Vec::new()).collect();
+        for (i, path) in index.occurrences.keys().enumerate() {
+            if i.is_multiple_of(10_000) && !current() {
+                return Err(Error::Cancelled);
+            }
+            let part = bucket(path);
+            if pre_reused[part].is_none() {
+                files[part].push(path);
+            }
+        }
+        for (i, symbol) in index.by_symbol.keys().enumerate() {
+            if i.is_multiple_of(10_000) && !current() {
+                return Err(Error::Cancelled);
+            }
+            let part = bucket(symbol);
+            if pre_reused[part].is_none() {
+                defs[part].push(symbol);
+            }
+        }
+        let mut result = Vec::with_capacity(PIECES);
+        let mut new_piece_bytes = 0u64;
+        let skipped_fingerprints = reused_pieces;
+        for part in 0..PIECES {
+            if !current() {
+                return Err(Error::Cancelled);
+            }
+            if let Some(piece) = pre_reused[part].take() {
+                result.push(piece);
+                continue;
+            }
+            files[part].sort_unstable();
+            defs[part].sort_unstable();
+            let mut hash = Sha256::new();
+            hash.update(b"jabar-definition-piece-v3");
+            let mut file_rows = Vec::with_capacity(files[part].len());
+            for (i, path) in files[part].iter().enumerate() {
+                if i.is_multiple_of(1000) && !current() {
+                    return Err(Error::Cancelled);
+                }
+                let bytes = packed_file(index, &index.occurrences[*path], &current)?;
+                hash_record(&mut hash, b'f', path, &bytes);
+                file_rows.push(((*path).clone(), bytes));
+            }
+            let mut def_rows = Vec::with_capacity(defs[part].len());
+            for (i, symbol) in defs[part].iter().enumerate() {
+                if i.is_multiple_of(10000) && !current() {
+                    return Err(Error::Cancelled);
+                }
+                let sites: Vec<_> = index
+                    .definition_sites(symbol)
+                    .into_iter()
+                    .map(|d| DefinitionSite {
+                        path: d.path.clone(),
+                        range: d.range,
+                        encoding: d.encoding,
+                    })
+                    .collect();
+                let bytes = encode(&sites)?;
+                hash_record(&mut hash, b'd', symbol, &bytes);
+                def_rows.push(((*symbol).clone(), bytes));
+            }
+            let input_checksum: [u8; 32] = hash.finalize().into();
+            let dest = piece_path(path, part);
+            let old = previous
+                .and_then(|(p, meta)| meta.get(part).map(|m| (p, m)))
+                .filter(|(_, m)| m.input_checksum == input_checksum);
+            let reused = if let Some((base, meta)) = old {
+                let source = piece_path(base, part);
+                if let Some(copied) = reuse_piece(&source, &dest, meta, &current)? {
+                    copied_bytes += copied;
+                    Some(meta.clone())
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            let metadata = match reused {
+                Some(m) => {
+                    reused_pieces += 1;
+                    m
+                }
+                None => {
+                    create_piece(&dest, &file_rows, &def_rows, &current)?;
+                    let (bytes, checksum) = file_hash(&dest, &current)?;
+                    new_piece_bytes += bytes;
+                    PieceMetadata { input_checksum, checksum, bytes }
+                }
+            };
+            result.push(metadata);
+        }
+        File::open(path)?.sync_all()?;
+        tracing::info!(
+            reused_pieces,
+            skipped_fingerprints,
+            rebuilt_pieces = PIECES - reused_pieces,
+            new_piece_bytes,
+            copied_bytes,
+            "definition cache pieces prepared"
+        );
+        Ok((
+            result,
+            PieceBuildStats { reused_pieces, skipped_fingerprints, new_piece_bytes, copied_bytes },
+        ))
+    }
     pub fn create_new(
         path: &Path,
         index: &SymbolIndex,
-        is_current: impl Fn() -> bool,
+        current: impl Fn() -> bool,
     ) -> Result<(), Error> {
-        if !is_current() {
-            return Err(Error::Cancelled);
-        }
-        OpenOptions::new().write(true).create_new(true).open(path)?;
-        let mut db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
-        db.execute_batch("PRAGMA journal_mode=DELETE; PRAGMA synchronous=FULL;
-            CREATE TABLE files(path TEXT PRIMARY KEY, occurrences BLOB NOT NULL) WITHOUT ROWID;
-            CREATE TABLE symbols(id INTEGER PRIMARY KEY, symbol TEXT NOT NULL UNIQUE);
-            CREATE TABLE definitions(symbol_id INTEGER NOT NULL, seq INTEGER NOT NULL, payload BLOB NOT NULL,
-              PRIMARY KEY(symbol_id,seq)) WITHOUT ROWID;")?;
-        let tx = db.transaction()?;
-        {
-            let mut insert = tx.prepare_cached("INSERT INTO symbols(id,symbol) VALUES(?1,?2)")?;
-            for (id, symbol) in index.symbol_names.iter().enumerate() {
-                if id.is_multiple_of(10_000) && !is_current() {
-                    return Err(Error::Cancelled);
-                }
-                insert.execute(params![id as i64, symbol])?;
-            }
-        }
-        {
-            let mut files =
-                tx.prepare_cached("INSERT INTO files(path,occurrences) VALUES(?1,?2)")?;
-            for (i, (path, occurrences)) in index.occurrences.iter().enumerate() {
-                if i.is_multiple_of(1000) && !is_current() {
-                    return Err(Error::Cancelled);
-                }
-                let bytes =
-                    rmp_serde::to_vec(occurrences).map_err(|e| Error::Codec(e.to_string()))?;
-                files.execute(params![path, bytes])?;
-            }
-        }
-        {
-            let mut insert = tx.prepare_cached(
-                "INSERT INTO definitions(symbol_id,seq,payload) VALUES(?1,?2,?3)",
-            )?;
-            let mut add_symbol =
-                tx.prepare_cached("INSERT INTO symbols(id,symbol) VALUES(?1,?2)")?;
-            let mut extras = rustc_hash::FxHashMap::default();
-            for (seq, def) in index.definitions.iter().enumerate() {
-                if seq.is_multiple_of(10_000) && !is_current() {
-                    return Err(Error::Cancelled);
-                }
-                let id = if let Some(id) = index.symbol_ids.get(&def.symbol) {
-                    *id as i64
-                } else if let Some(id) = extras.get(&def.symbol) {
-                    *id
-                } else {
-                    let id = (index.symbol_names.len() + extras.len()) as i64;
-                    add_symbol.execute(params![id, def.symbol])?;
-                    extras.insert(def.symbol.clone(), id);
-                    id
-                };
-                let site = DefinitionSite {
-                    path: def.path.clone(),
-                    range: def.range,
-                    encoding: def.encoding,
-                };
-                let payload = rmp_serde::to_vec(&site).map_err(|e| Error::Codec(e.to_string()))?;
-                insert.execute(params![id, seq as i64, payload])?;
-            }
-        }
-        if !is_current() {
-            return Err(Error::Cancelled);
-        }
-        tx.pragma_update(None, "application_id", APPLICATION_ID)?;
-        tx.pragma_update(None, "user_version", FORMAT_VERSION)?;
-        tx.commit()?;
-        db.close().map_err(|(_, err)| Error::Sqlite(err))?;
-        Ok(())
+        Self::create_with_reuse(path, index, None, current).map(|_| ())
     }
-
-    /// Opens a generation read-only and checks its application and schema IDs.
-    /// This does not check whole-file integrity or freshness.
     pub fn open(path: &Path) -> Result<Self, Error> {
-        let db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-        let app: i64 = db.pragma_query_value(None, "application_id", |r| r.get(0))?;
-        let version: i64 = db.pragma_query_value(None, "user_version", |r| r.get(0))?;
-        if app != APPLICATION_ID || version != FORMAT_VERSION {
+        if !path.is_dir() {
             return Err(Error::InvalidFormat);
+        }
+        let mut db = Vec::with_capacity(PIECES);
+        for part in 0..PIECES {
+            if !piece_path(path, part).is_file() {
+                return Err(Error::InvalidFormat);
+            }
+            let connection = Connection::open_with_flags(
+                piece_path(path, part),
+                OpenFlags::SQLITE_OPEN_READ_ONLY,
+            )?;
+            let app: i64 = connection.pragma_query_value(None, "application_id", |r| r.get(0))?;
+            let version: i64 = connection.pragma_query_value(None, "user_version", |r| r.get(0))?;
+            if app != APPLICATION_ID || version != FORMAT_VERSION {
+                return Err(Error::InvalidFormat);
+            }
+            db.push(connection);
         }
         Ok(Self { db })
     }
-
-    /// Returns the same narrowest half-open occurrence as `SymbolIndex`.
     pub fn symbol_at(&self, path: &str, line: u32, col: u32) -> Result<Option<String>, Error> {
-        let bytes: Option<Vec<u8>> = self
-            .db
-            .query_row("SELECT occurrences FROM files WHERE path=?1", [path], |r| r.get(0))
+        let bytes: Option<Vec<u8>> = self.db[bucket(path)]
+            .query_row("SELECT payload FROM files WHERE path=?1", [path], |r| r.get(0))
             .optional()?;
-        let Some(bytes) = bytes else { return Ok(None) };
-        let occurrences: Vec<Occurrence> =
+        let Some(bytes) = bytes else {
+            return Ok(None);
+        };
+        let packed: PackedFile =
             rmp_serde::from_slice(&bytes).map_err(|e| Error::Codec(e.to_string()))?;
         let mut best: Option<Occurrence> = None;
-        for occ in occurrences {
+        for occ in packed.occurrences {
             if occ.range.start_line > line {
                 break;
             }
             if covers(&occ.range, line, col)
-                && best.as_ref().is_none_or(|prev| span_len(&occ.range) < span_len(&prev.range))
+                && best.as_ref().is_none_or(|p| span_len(&occ.range) < span_len(&p.range))
             {
                 best = Some(occ);
             }
         }
-        match best {
-            None => Ok(None),
-            Some(occ) => Ok(Some(self.db.query_row(
-                "SELECT symbol FROM symbols WHERE id=?1",
-                [occ.symbol],
-                |r| r.get(0),
-            )?)),
-        }
+        best.map(|o| packed.symbols.get(o.symbol as usize).cloned().ok_or(Error::InvalidFormat))
+            .transpose()
     }
-
-    /// Returns distinct declaration sites in the original index's order.
     pub fn definition_sites(&self, symbol: &str) -> Result<Vec<DefinitionSite>, Error> {
-        let mut stmt = self.db.prepare_cached("SELECT d.payload FROM definitions d JOIN symbols s ON s.id=d.symbol_id WHERE s.symbol=?1 ORDER BY d.seq")?;
-        let mut rows = stmt.query([symbol])?;
-        let mut defs = Vec::new();
-        while let Some(row) = rows.next()? {
-            let bytes: Vec<u8> = row.get(0)?;
-            defs.push(rmp_serde::from_slice(&bytes).map_err(|e| Error::Codec(e.to_string()))?);
+        let bytes: Option<Vec<u8>> = self.db[bucket(symbol)]
+            .query_row("SELECT payload FROM definitions WHERE symbol=?1", [symbol], |r| r.get(0))
+            .optional()?;
+        match bytes {
+            Some(bytes) => rmp_serde::from_slice(&bytes).map_err(|e| Error::Codec(e.to_string())),
+            None => Ok(Vec::new()),
         }
-        Ok(defs)
     }
-
-    /// Checks SQLite's full database structure. Callers must still validate
-    /// provenance, generation identity and any separate checksums.
     pub fn verify_integrity(&self) -> Result<(), Error> {
-        let mut stmt = self.db.prepare("PRAGMA integrity_check")?;
-        let mut rows = stmt.query([])?;
-        let mut count = 0;
-        while let Some(row) = rows.next()? {
-            let result: String = row.get(0)?;
-            if result != "ok" {
-                return Err(Error::Codec(result));
+        for db in &self.db {
+            let mut stmt = db.prepare("PRAGMA integrity_check")?;
+            let mut rows = stmt.query([])?;
+            let mut count = 0;
+            while let Some(row) = rows.next()? {
+                if row.get::<_, String>(0)? != "ok" {
+                    return Err(Error::InvalidFormat);
+                }
+                count += 1;
             }
-            count += 1;
-        }
-        if count != 1 {
-            return Err(Error::InvalidFormat);
+            if count != 1 {
+                return Err(Error::InvalidFormat);
+            }
         }
         Ok(())
     }
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -308,6 +557,131 @@ mod tests {
                 (&def.path, def.range, def.encoding)
             );
         }
+    }
+
+    #[test]
+    fn reuses_unchanged_pieces_across_id_changes_and_keeps_old_readers() {
+        let root = tempfile::tempdir().unwrap();
+        let old_path = root.path().join("old");
+        let same_path = root.path().join("same");
+        let new_path = root.path().join("new");
+        let original = sample();
+        let old_pieces =
+            DiskDefinitionIndex::create_with_reuse(&old_path, &original, None, || true).unwrap();
+        let old_reader = DiskDefinitionIndex::open(&old_path).unwrap();
+
+        // A full rebuild may assign different numeric IDs to the same symbols.
+        let mut reordered = sample();
+        let n = reordered.symbol_names.len() as u32;
+        reordered.symbol_names.reverse();
+        for id in reordered.symbol_ids.values_mut() {
+            *id = n - 1 - *id;
+        }
+        for occurrences in reordered.occurrences.values_mut() {
+            for occurrence in occurrences {
+                occurrence.symbol = n - 1 - occurrence.symbol;
+            }
+        }
+        let same = DiskDefinitionIndex::create_with_reuse(
+            &same_path,
+            &reordered,
+            Some((&old_path, &old_pieces)),
+            || true,
+        )
+        .unwrap();
+        assert_eq!(same, old_pieces);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            for part in 0..PIECES {
+                assert_eq!(
+                    fs::metadata(piece_path(&old_path, part)).unwrap().ino(),
+                    fs::metadata(piece_path(&same_path, part)).unwrap().ino()
+                );
+            }
+        }
+
+        let mut changed = sample();
+        let mut def = changed.definition("narrow").unwrap().clone();
+        def.symbol = "new symbol".into();
+        def.path = "src/New.java".into();
+        changed.insert(def);
+        let updated = DiskDefinitionIndex::create_with_reuse(
+            &new_path,
+            &changed,
+            Some((&old_path, &old_pieces)),
+            || true,
+        )
+        .unwrap();
+        assert_eq!(
+            updated
+                .iter()
+                .zip(&old_pieces)
+                .filter(|(a, b)| a.input_checksum != b.input_checksum)
+                .count(),
+            1
+        );
+        let new_reader = DiskDefinitionIndex::open(&new_path).unwrap();
+        assert!(old_reader.definition_sites("new symbol").unwrap().is_empty());
+        assert_eq!(new_reader.definition_sites("new symbol").unwrap().len(), 1);
+        assert_eq!(new_reader.symbol_at("src/Use.java", 1, 3).unwrap().as_deref(), Some("narrow"));
+        assert_eq!(old_reader.definition_sites("narrow").unwrap().len(), 2);
+    }
+
+    #[test]
+    fn removing_shard_contributions_preserves_other_definition_sites() {
+        let root = tempfile::tempdir().unwrap();
+        let old_path = root.path().join("old");
+        let new_path = root.path().join("new");
+        let old_index = sample();
+        let old_meta =
+            DiskDefinitionIndex::create_with_reuse(&old_path, &old_index, None, || true).unwrap();
+        let old_reader = DiskDefinitionIndex::open(&old_path).unwrap();
+        let mut occ = Occurrence::new();
+        occ.symbol = "narrow".into();
+        occ.range = vec![0, 0, 6];
+        occ.symbol_roles = SymbolRole::Definition as i32;
+        let mut doc = Document::new();
+        doc.relative_path = "src/B.java".into();
+        doc.occurrences.push(occ);
+        let mut shard = Index::new();
+        shard.documents.push(doc);
+        let mut new_index = SymbolIndex::default();
+        assert!(new_index.add_shard(&shard.write_to_bytes().unwrap(), "remaining"));
+        let new_meta = DiskDefinitionIndex::create_with_reuse(
+            &new_path,
+            &new_index,
+            Some((&old_path, &old_meta)),
+            || true,
+        )
+        .unwrap();
+        assert!(old_meta.iter().zip(&new_meta).any(|(a, b)| a.input_checksum == b.input_checksum));
+        let reader = DiskDefinitionIndex::open(&new_path).unwrap();
+        assert_eq!(reader.symbol_at("src/Use.java", 1, 3).unwrap(), None);
+        let sites = reader.definition_sites("narrow").unwrap();
+        assert_eq!(sites.len(), 1);
+        assert_eq!(sites[0].path, "src/B.java");
+        assert_eq!(old_reader.definition_sites("narrow").unwrap().len(), 2);
+    }
+
+    #[test]
+    fn corrupt_old_piece_is_rebuilt_before_reuse() {
+        let root = tempfile::tempdir().unwrap();
+        let old_path = root.path().join("old");
+        let new_path = root.path().join("new");
+        let index = sample();
+        let old = DiskDefinitionIndex::create_with_reuse(&old_path, &index, None, || true).unwrap();
+        fs::write(piece_path(&old_path, 0), b"corrupt").unwrap();
+        let new = DiskDefinitionIndex::create_with_reuse(
+            &new_path,
+            &index,
+            Some((&old_path, &old)),
+            || true,
+        )
+        .unwrap();
+        assert_eq!(new[0].input_checksum, old[0].input_checksum);
+        assert_ne!(new[0].bytes, 7);
+        DiskDefinitionIndex::open(&new_path).unwrap().verify_integrity().unwrap();
     }
 
     #[test]
