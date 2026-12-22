@@ -14,7 +14,7 @@
       "lspServers": {
         "jabar": {
           "command": "jabar",
-          "args": [],
+          "args": ["--shared"],
           "extensionToLanguage": {
             ".java": "java"
           }

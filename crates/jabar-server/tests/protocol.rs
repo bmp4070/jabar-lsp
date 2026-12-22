@@ -225,7 +225,7 @@ fn definition_cache_is_published_and_corruption_falls_back_to_shards() {
     harness.shutdown();
     let generation = std::fs::read_to_string(&pointer).unwrap();
     let data = pointer.parent().unwrap().join(generation.trim());
-    let file = data.join("definitions.sqlite");
+    let file = symbol_index::disk::piece_path(&data.join("pieces"), 0);
     use std::io::{Read as _, Seek as _, Write as _};
     let mut file = std::fs::OpenOptions::new().read(true).write(true).open(file).unwrap();
     file.seek(std::io::SeekFrom::Start(128)).unwrap();
@@ -468,5 +468,84 @@ fn status_reports_a_healthy_server() {
     assert_eq!(status["indexLoading"], json!(false));
     assert_eq!(status["health"]["concerns"], json!([]), "nothing should have tripped a threshold");
     assert!(status["health"]["ops"].is_array());
+    harness.shutdown();
+}
+
+#[test]
+fn reference_pages_preserve_ranking_and_expire_on_reload() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path().join(".jabar/index");
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut shard = scip::types::Index::new();
+    // Ingestion order intentionally conflicts with proximity and line order.
+    for (path, count) in [("a/Z.java", 5001), ("src/B.java", 1), ("src/Foo.java", 2)] {
+        let mut doc = scip::types::Document::new();
+        doc.relative_path = path.to_owned();
+        doc.language = "java".to_owned();
+        for line in (0..count).rev() {
+            let mut occurrence = scip::types::Occurrence::new();
+            occurrence.symbol = "semanticdb maven . . example/Foo#".to_owned();
+            occurrence.range = vec![line, 0, 3];
+            if path == "src/Foo.java" && line == 0 {
+                occurrence.symbol_roles = scip::types::SymbolRole::Definition as i32;
+            }
+            doc.occurrences.push(occurrence);
+        }
+        shard.documents.push(doc);
+    }
+    std::fs::write(dir.join("foo.scip"), shard.write_to_bytes().unwrap()).unwrap();
+    let root = lsp_types::Url::from_directory_path(temp.path()).unwrap();
+    let mut harness = Harness::start(Some(root.as_str()), default_client());
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while harness.status()["indexLoaded"] != true {
+        assert!(Instant::now() < deadline);
+        thread::sleep(Duration::from_millis(10));
+    }
+    let mut params = json!({
+        "textDocument": {"uri": root.join("src/Foo.java").unwrap()},
+        "position": {"line": 0, "character": 0},
+        "context": {"includeDeclaration": true},
+        "limit": 2,
+    });
+    let id = harness.send_request("textDocument/references", params.clone());
+    let standard = harness.expect_ok(id);
+    assert_eq!(standard.as_array().unwrap().len(), 5000);
+    let id = harness.send_request("jabar/references", params.clone());
+    let first = harness.expect_ok(id);
+    assert_eq!(first["total"], 5004);
+    assert_eq!(first["returned"], 2);
+    assert_eq!(first["truncated"], true);
+    assert_eq!(first["locations"][0]["range"]["start"]["line"], 0);
+    assert_eq!(first["locations"][1]["range"]["start"]["line"], 1);
+    assert!(first["nextCursor"].is_object());
+    params["cursor"] = first["nextCursor"].clone();
+    params["limit"] = json!(5000);
+    let id = harness.send_request("jabar/references", params.clone());
+    let middle = harness.expect_ok(id);
+    assert_eq!(middle["locations"][0]["uri"], json!(root.join("src/B.java").unwrap()));
+    assert_eq!(middle["returned"], 5000);
+    assert_eq!(middle["locations"].as_array().unwrap()[..4998], standard.as_array().unwrap()[2..]);
+    params["cursor"] = middle["nextCursor"].clone();
+    let id = harness.send_request("jabar/references", params.clone());
+    let last = harness.expect_ok(id);
+    assert_eq!(last["returned"], 2);
+    assert_eq!(last["locations"][0]["range"]["start"]["line"], 4999);
+    assert_eq!(last["locations"][1]["range"]["start"]["line"], 5000);
+    assert!(last["nextCursor"].is_null());
+
+    let mut changed = params.clone();
+    changed["context"]["includeDeclaration"] = json!(false);
+    let id = harness.send_request("jabar/references", changed);
+    assert_eq!(harness.expect_err(id).code, lsp_server::ErrorCode::ContentModified as i32);
+    for limit in [0, 5001] {
+        let mut invalid = params.clone();
+        invalid["limit"] = json!(limit);
+        let id = harness.send_request("jabar/references", invalid);
+        assert_eq!(harness.expect_err(id).code, lsp_server::ErrorCode::InvalidParams as i32);
+    }
+    let id = harness.send_request("jabar/loadIndex", json!({"path":dir}));
+    harness.expect_ok(id);
+    let id = harness.send_request("jabar/references", params);
+    assert_eq!(harness.expect_err(id).code, lsp_server::ErrorCode::ContentModified as i32);
     harness.shutdown();
 }

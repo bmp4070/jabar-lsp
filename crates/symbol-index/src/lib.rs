@@ -293,6 +293,10 @@ pub struct SymbolIndex {
     /// Interned symbol strings, indexed by the ids in [`Occurrence`].
     symbol_names: Vec<String>,
     symbol_ids: FxHashMap<String, u32>,
+    // Available only for a verified shard load; intentionally not persisted
+    // in whole-index snapshots, whose format and freshness policy stay intact.
+    #[serde(skip)]
+    shard_footprints: Option<Vec<ShardFootprint>>,
     shards: usize,
 }
 
@@ -303,6 +307,13 @@ pub struct ShardMetadata {
     pub path: PathBuf,
     pub len: u64,
     pub modified_ns: u64,
+}
+
+/// Conservative definition-cache bucket coverage of a successfully read shard.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ShardFootprint {
+    pub shard: ShardMetadata,
+    pub bucket_mask: u16,
 }
 
 /// The result of loading a previously scanned shard set.
@@ -428,11 +439,21 @@ impl SymbolIndex {
     pub fn load_shards(dir: &Path, shards: &[ShardMetadata]) -> ShardLoad {
         let mut index = SymbolIndex::default();
         let mut failed = Vec::new();
+        let mut footprints = Vec::with_capacity(shards.len());
+        let mut symbol_buckets = Vec::new();
         for shard in shards {
             let path = dir.join(&shard.path);
             match std::fs::read(&path) {
                 Ok(bytes) => {
-                    if !index.add_shard_with(&bytes, &path.display().to_string(), false) {
+                    let mut mask = 0u16;
+                    if index.add_shard_with(
+                        &bytes,
+                        &path.display().to_string(),
+                        false,
+                        Some((&mut mask, &mut symbol_buckets)),
+                    ) {
+                        footprints.push(ShardFootprint { shard: shard.clone(), bucket_mask: mask });
+                    } else {
                         failed.push(shard.path.clone());
                     }
                 }
@@ -447,7 +468,15 @@ impl SymbolIndex {
         for references in index.references.values_mut() {
             Self::deduplicate_references(references);
         }
+        if failed.is_empty() {
+            index.shard_footprints = Some(footprints);
+        }
         ShardLoad { index, failed }
+    }
+
+    /// Footprints are present only for a complete, directly loaded shard set.
+    pub fn shard_footprints(&self) -> Option<&[ShardFootprint]> {
+        self.shard_footprints.as_deref()
     }
 
     /// Persists all lookup tables so a cache hit needs no SCIP decode or map build.
@@ -463,10 +492,17 @@ impl SymbolIndex {
 
     /// Adds one shard's contents. `origin` is used only for diagnostics.
     pub fn add_shard(&mut self, bytes: &[u8], origin: &str) -> bool {
-        self.add_shard_with(bytes, origin, true)
+        self.shard_footprints = None;
+        self.add_shard_with(bytes, origin, true, None)
     }
 
-    fn add_shard_with(&mut self, bytes: &[u8], origin: &str, deduplicate: bool) -> bool {
+    fn add_shard_with(
+        &mut self,
+        bytes: &[u8],
+        origin: &str,
+        deduplicate: bool,
+        mut tracking: Option<(&mut u16, &mut Vec<u8>)>,
+    ) -> bool {
         let index = match Index::parse_from_bytes(bytes) {
             Ok(index) => index,
             Err(err) => {
@@ -481,6 +517,9 @@ impl SymbolIndex {
         for doc in &index.documents {
             let encoding = PositionEncoding::of(doc);
             let path = doc.relative_path.clone();
+            if let Some((mask, _)) = tracking.as_mut() {
+                **mask |= 1u16 << disk::bucket(&path);
+            }
             let mut reference_path_id = None;
 
             // `symbols` carries the metadata (kind, docs, relationships);
@@ -501,6 +540,12 @@ impl SymbolIndex {
                 }
                 let roles = occ.symbol_roles;
                 let symbol_id = self.intern_symbol(&occ.symbol);
+                if let Some((mask, buckets)) = tracking.as_mut() {
+                    if symbol_id as usize == buckets.len() {
+                        buckets.push(disk::bucket(&occ.symbol) as u8);
+                    }
+                    **mask |= 1u16 << buckets[symbol_id as usize];
+                }
                 self.occurrences
                     .entry(path.clone())
                     .or_default()
@@ -654,6 +699,7 @@ impl SymbolIndex {
     /// An already indexed declaration site is ignored, so overlapping targets
     /// cannot double it while distinct sites for one symbol remain visible.
     pub fn insert(&mut self, def: Definition) {
+        self.shard_footprints = None;
         // One symbol can have several real declaration sites. Only the same
         // symbol at the same path and range is a duplicate shard row.
         if self.by_path.get(&def.path).is_some_and(|sites| {
@@ -1371,6 +1417,37 @@ mod tests {
         let loaded = SymbolIndex::load_shards(dir.path(), &shards);
         assert_eq!(loaded.index.shard_count(), 1);
         assert_eq!(loaded.failed, [PathBuf::from("bad.scip"), PathBuf::from("missing.scip")]);
+    }
+
+    #[test]
+    fn shard_footprints_require_a_complete_direct_load_and_are_not_snapshotted() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut shard = Index::new();
+        let mut doc = scip::types::Document::new();
+        doc.relative_path = "src/Foo.java".into();
+        let mut occ = scip::types::Occurrence::new();
+        occ.symbol = "java Foo#".into();
+        occ.range = vec![0, 0, 3];
+        doc.occurrences.push(occ);
+        shard.documents.push(doc);
+        let bytes = shard.write_to_bytes().unwrap();
+        std::fs::write(dir.path().join("foo.scip"), &bytes).unwrap();
+        let mut loaded = SymbolIndex::load_validated(dir.path()).unwrap().index;
+        let mask = loaded.shard_footprints().unwrap()[0].bucket_mask;
+        assert_ne!(mask & (1u16 << disk::bucket("src/Foo.java")), 0);
+        assert_ne!(mask & (1u16 << disk::bucket("java Foo#")), 0);
+        let mut snapshot = Vec::new();
+        loaded.write_snapshot(&mut snapshot).unwrap();
+        assert!(
+            SymbolIndex::read_snapshot(snapshot.as_slice()).unwrap().shard_footprints().is_none()
+        );
+        assert!(loaded.add_shard(&bytes, "appended"));
+        assert!(loaded.shard_footprints().is_none());
+        std::fs::write(dir.path().join("bad.scip"), b"invalid protobuf").unwrap();
+        let shards = SymbolIndex::scan_shards(dir.path()).unwrap();
+        let partial = SymbolIndex::load_shards(dir.path(), &shards);
+        assert!(!partial.failed.is_empty());
+        assert!(partial.index.shard_footprints().is_none());
     }
 
     #[test]

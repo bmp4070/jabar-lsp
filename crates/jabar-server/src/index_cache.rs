@@ -14,15 +14,15 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use symbol_index::disk::DiskDefinitionIndex;
-use symbol_index::{ShardMetadata, SymbolIndex};
+use symbol_index::disk::{DiskDefinitionIndex, PIECES, PieceBuildStats, PieceMetadata, piece_path};
+use symbol_index::{ShardFootprint, ShardMetadata, SymbolIndex};
 
 use crate::config::Config;
 
 // Rebuild older snapshots, which could silently omit typed-range occurrences.
 const VERSION: u32 = 4;
-// The compact definition database is incompatible with the original layout.
-const DEFINITION_VERSION: u32 = 5;
+// Partitioned definition generations are incompatible with earlier formats.
+const DEFINITION_VERSION: u32 = 6;
 const MAGIC: &[u8; 8] = b"JABARIDX";
 static NEXT_GENERATION: AtomicU64 = AtomicU64::new(0);
 
@@ -90,7 +90,6 @@ pub struct DefinitionHit {
     pub index: DiskDefinitionIndex,
     pub key: CacheKey,
     pub dir: PathBuf,
-    pub shards: Vec<ShardMetadata>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -98,8 +97,32 @@ struct DefinitionManifest {
     version: u32,
     key: CacheKey,
     shards: Vec<ShardMetadata>,
-    bytes: u64,
-    checksum: [u8; 32],
+    #[serde(default)]
+    pieces: Vec<PieceMetadata>,
+    #[serde(default)]
+    footprints: Option<Vec<ShardFootprint>>,
+    #[serde(default)]
+    symbol_order_checksum: Option<[u8; 32]>,
+    #[serde(default)]
+    provenance_checksum: Option<[u8; 32]>,
+    #[serde(default)]
+    build_stats: Option<PieceBuildStats>,
+}
+
+fn footprints_match(shards: &[ShardMetadata], footprints: &[ShardFootprint]) -> bool {
+    shards.len() == footprints.len() && shards.iter().zip(footprints).all(|(a, b)| *a == b.shard)
+}
+
+fn provenance_checksum(manifest: &DefinitionManifest) -> io::Result<[u8; 32]> {
+    let bytes = serde_json::to_vec(&(
+        manifest.version,
+        &manifest.key,
+        &manifest.shards,
+        &manifest.pieces,
+        &manifest.footprints,
+        manifest.symbol_order_checksum,
+    ))?;
+    Ok(Sha256::digest(bytes).into())
 }
 
 fn sha256_file(mut file: &File) -> io::Result<[u8; 32]> {
@@ -116,7 +139,7 @@ fn sha256_file(mut file: &File) -> io::Result<[u8; 32]> {
 }
 
 fn definition_data_name() -> &'static str {
-    "definitions.sqlite"
+    "pieces"
 }
 
 fn definition_data_hash(path: &Path, sync: bool) -> io::Result<(u64, [u8; 32])> {
@@ -157,23 +180,20 @@ pub fn load_definitions(
         return Ok(None);
     }
     let path = folder.join(definition_data_name());
-    let (bytes, checksum) = definition_data_hash(&path, false)?;
-    if bytes != manifest.bytes {
+    if manifest.pieces.len() != PIECES {
         return Ok(None);
     }
-    if checksum != manifest.checksum
-        || !recorded_shards_match(dir, &manifest.shards)?
-        || !key.still_current(root, dir)
-    {
+    for (part, expected) in manifest.pieces.iter().enumerate() {
+        let (bytes, checksum) = definition_data_hash(&piece_path(&path, part), false)?;
+        if bytes != expected.bytes || checksum != expected.checksum {
+            return Ok(None);
+        }
+    }
+    if !recorded_shards_match(dir, &manifest.shards)? || !key.still_current(root, dir) {
         return Ok(None);
     }
     let index = DiskDefinitionIndex::open(&path).map_err(io::Error::other)?;
-    Ok(Some(DefinitionHit {
-        index,
-        key: key.clone(),
-        dir: dir.to_owned(),
-        shards: manifest.shards,
-    }))
+    Ok(Some(DefinitionHit { index, key: key.clone(), dir: dir.to_owned() }))
 }
 
 fn recorded_shards_match(dir: &Path, shards: &[ShardMetadata]) -> io::Result<bool> {
@@ -240,9 +260,49 @@ pub fn store_definitions(
             fs::remove_file(entry.path())?;
         }
     }
-    if matches!(load_definitions(root, dir, key), Ok(Some(hit)) if hit.shards == shards) {
+    // Old pieces are immutable. Their content checksums are verified before reuse.
+    // Shard metadata may have changed; each bucket is compared against the
+    // newly built merged index before the previous bucket is reused.
+    let previous = fs::read_to_string(cache.join("CURRENT")).ok().and_then(|value| {
+        let name = value.trim();
+        if !name.starts_with("g-") || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {
+            return None;
+        }
+        let folder = cache.join(name);
+        let manifest: DefinitionManifest =
+            serde_json::from_reader(File::open(folder.join("manifest.json")).ok()?).ok()?;
+        (manifest.version == DEFINITION_VERSION
+            && manifest.key == *key
+            && manifest.pieces.len() == PIECES)
+            .then_some((folder.join(definition_data_name()), manifest))
+    });
+    if previous.as_ref().is_some_and(|(_, manifest)| manifest.shards == shards)
+        && matches!(load_definitions(root, dir, key), Ok(Some(_)))
+    {
         return Ok(());
     }
+    let footprints = index
+        .shard_footprints()
+        .filter(|footprints| footprints_match(shards, footprints))
+        .map(<[ShardFootprint]>::to_vec);
+    let symbol_order_checksum = footprints
+        .as_ref()
+        .map(|_| symbol_index::disk::symbol_order_checksum(index, &is_current))
+        .transpose()
+        .map_err(io::Error::other)?;
+    let affected = previous.as_ref().and_then(|(_, manifest)| {
+        let old = manifest.footprints.as_deref()?;
+        let new = footprints.as_deref()?;
+        if !footprints_match(&manifest.shards, old)
+            || manifest.symbol_order_checksum != symbol_order_checksum
+            || symbol_order_checksum.is_none()
+            || manifest.provenance_checksum != provenance_checksum(manifest).ok()
+            || manifest.provenance_checksum.is_none()
+        {
+            return None;
+        }
+        Some(symbol_index::disk::affected_shard_buckets(old, new))
+    });
     let generation = format!(
         "g-{}-{}-{}",
         SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos(),
@@ -254,8 +314,14 @@ pub fn store_definitions(
     let mut published = false;
     let result = (|| {
         let path = staging.join(definition_data_name());
-        DiskDefinitionIndex::create_new(&path, index, &is_current).map_err(io::Error::other)?;
-        let (bytes, checksum) = definition_data_hash(&path, true)?;
+        let (pieces, build_stats) = DiskDefinitionIndex::create_with_reuse_affected(
+            &path,
+            index,
+            previous.as_ref().map(|(path, manifest)| (path.as_path(), manifest.pieces.as_slice())),
+            affected,
+            &is_current,
+        )
+        .map_err(io::Error::other)?;
         if !is_current()
             || SymbolIndex::scan_shards(dir)? != shards
             || !key.still_current(root, dir)
@@ -264,13 +330,19 @@ pub fn store_definitions(
                 "shards or workspace changed while building definition cache",
             ));
         }
-        let manifest = DefinitionManifest {
+        let mut manifest = DefinitionManifest {
             version: DEFINITION_VERSION,
             key: key.clone(),
             shards: shards.to_vec(),
-            bytes,
-            checksum,
+            pieces,
+            footprints,
+            symbol_order_checksum,
+            provenance_checksum: None,
+            build_stats: Some(build_stats),
         };
+        if manifest.footprints.is_some() {
+            manifest.provenance_checksum = Some(provenance_checksum(&manifest)?);
+        }
         let mut file = BufWriter::new(File::create(staging.join("manifest.json"))?);
         serde_json::to_writer(&mut file, &manifest)?;
         file.flush()?;
@@ -311,9 +383,7 @@ pub fn invalidate(root: &Path) {
     let _ = fs::remove_file(cache_dir(root).join("CURRENT"));
 }
 
-/// Returns a validated snapshot, or a miss. Corruption never prevents a shard
-/// fallback, and no recursive filesystem walk occurs on this path.
-pub fn load(root: &Path, key: &CacheKey) -> io::Result<Option<CacheHit>> {
+fn current_cache(root: &Path) -> io::Result<Option<PathBuf>> {
     let cache = cache_dir(root);
     let generation = match fs::read_to_string(cache.join("CURRENT")) {
         Ok(generation) => generation,
@@ -327,6 +397,39 @@ pub fn load(root: &Path, key: &CacheKey) -> io::Result<Option<CacheHit>> {
         return Ok(None);
     }
     let dir = cache.join(generation);
+    Ok(Some(dir))
+}
+
+/// Reuse the default output tree's cache identity for read-only navigation.
+/// Never enable builds, resolve a custom output base, or run cached binaries.
+/// The regular loader still validates the full key and snapshot.
+pub fn cached_navigation_options(root: &Path) -> Option<serde_json::Value> {
+    #[derive(Deserialize)]
+    struct Header {
+        key: CacheKey,
+        version: u32,
+    }
+    let dir = current_cache(root).ok()??;
+    let header: Header =
+        serde_json::from_reader(BufReader::new(File::open(dir.join("manifest.json")).ok()?))
+            .ok()?;
+    let key = header.key;
+    if header.version != VERSION
+        || key.output_base.is_some()
+        || key.workspace != root
+        || key.output_tree != fs::canonicalize(root.join("bazel-bin")).ok()?
+    {
+        return None;
+    }
+    Some(
+        serde_json::json!({"bazel":key.bazel,"index":{"auto":false,"targets":key.targets,"scipJava":key.scip_java}}),
+    )
+}
+
+/// Returns a validated snapshot, or a miss. Corruption never prevents a shard
+/// fallback, and no recursive filesystem walk occurs on this path.
+pub fn load(root: &Path, key: &CacheKey) -> io::Result<Option<CacheHit>> {
+    let Some(dir) = current_cache(root)? else { return Ok(None) };
     let manifest: Manifest = serde_json::from_reader(File::open(dir.join("manifest.json"))?)?;
     if manifest.version != VERSION || manifest.key != *key {
         return Ok(None);
@@ -588,7 +691,7 @@ mod tests {
         fs::write(dir.join("tracked.scip"), b"tracked").unwrap();
         let cache = definition_cache_dir(temp.path());
         let generation = fs::read_to_string(cache.join("CURRENT")).unwrap();
-        let file = cache.join(generation.trim()).join(definition_data_name());
+        let file = piece_path(&cache.join(generation.trim()).join(definition_data_name()), 0);
         use std::io::{Seek, SeekFrom};
         let mut f = OpenOptions::new().read(true).write(true).open(file).unwrap();
         f.seek(SeekFrom::Start(128)).unwrap();
@@ -609,12 +712,288 @@ mod tests {
         let manifest_path = dir.join("manifest.json");
         let mut manifest: DefinitionManifest =
             serde_json::from_reader(File::open(&manifest_path).unwrap()).unwrap();
-        manifest.version = VERSION;
+        manifest.version = DEFINITION_VERSION - 1;
         serde_json::to_writer(File::create(manifest_path).unwrap(), &manifest).unwrap();
-        fs::remove_file(dir.join(definition_data_name())).unwrap();
+        fs::remove_dir_all(dir.join(definition_data_name())).unwrap();
         assert!(
             load_definitions(temp.path(), &temp.path().join("bazel-bin"), &key).unwrap().is_none()
         );
+    }
+
+    #[test]
+    fn changed_shards_reuse_pieces_and_keep_old_reader_consistent() {
+        let (temp, dir, key, index) = fixture();
+        fs::write(dir.join("tracked.scip"), b"old").unwrap();
+        let old_shards = SymbolIndex::scan_shards(&dir).unwrap();
+        store_definitions(temp.path(), &dir, &key, &old_shards, &index, || true).unwrap();
+        let old_reader = load_definitions(temp.path(), &dir, &key).unwrap().unwrap();
+        let cache = definition_cache_dir(temp.path());
+        let old_name = fs::read_to_string(cache.join("CURRENT")).unwrap();
+        let old_manifest: DefinitionManifest = serde_json::from_reader(
+            File::open(cache.join(old_name.trim()).join("manifest.json")).unwrap(),
+        )
+        .unwrap();
+
+        let mut updated = SymbolIndex::default();
+        let mut def = index.definition("java Foo#").unwrap().clone();
+        def.path = "src/NewFoo.java".into();
+        updated.insert(def);
+        fs::write(dir.join("tracked.scip"), b"new content").unwrap();
+        let new_shards = SymbolIndex::scan_shards(&dir).unwrap();
+        let calls = std::cell::Cell::new(0);
+        assert!(
+            store_definitions(temp.path(), &dir, &key, &new_shards, &updated, || {
+                calls.set(calls.get() + 1);
+                calls.get() < 8
+            })
+            .is_err()
+        );
+        assert_eq!(fs::read_to_string(cache.join("CURRENT")).unwrap(), old_name);
+        assert_eq!(old_reader.index.definition_sites("java Foo#").unwrap()[0].path, "src/Foo.java");
+
+        store_definitions(temp.path(), &dir, &key, &new_shards, &updated, || true).unwrap();
+        let new_name = fs::read_to_string(cache.join("CURRENT")).unwrap();
+        assert_ne!(new_name, old_name);
+        let new_manifest: DefinitionManifest = serde_json::from_reader(
+            File::open(cache.join(new_name.trim()).join("manifest.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            new_manifest
+                .pieces
+                .iter()
+                .zip(&old_manifest.pieces)
+                .filter(|(a, b)| a.input_checksum != b.input_checksum)
+                .count(),
+            1
+        );
+        assert_eq!(old_reader.index.definition_sites("java Foo#").unwrap()[0].path, "src/Foo.java");
+        assert_eq!(
+            load_definitions(temp.path(), &dir, &key)
+                .unwrap()
+                .unwrap()
+                .index
+                .definition_sites("java Foo#")
+                .unwrap()[0]
+                .path,
+            "src/NewFoo.java"
+        );
+        // Publish enough later generations to trigger cleanup while a reader
+        // still holds the original generation open.
+        for version in 0..2 {
+            let mut next = SymbolIndex::default();
+            let mut def = index.definition("java Foo#").unwrap().clone();
+            def.path = format!("src/Foo{version}.java");
+            next.insert(def);
+            fs::write(
+                dir.join("tracked.scip"),
+                format!("generation {version} with changed length"),
+            )
+            .unwrap();
+            let shards = SymbolIndex::scan_shards(&dir).unwrap();
+            store_definitions(temp.path(), &dir, &key, &shards, &next, || true).unwrap();
+        }
+        assert_eq!(old_reader.index.definition_sites("java Foo#").unwrap()[0].path, "src/Foo.java");
+    }
+
+    #[test]
+    fn shard_footprints_skip_only_unaffected_buckets_and_corruption_disables_shortcut() {
+        fn write_shard(path: &Path, symbol: &str, file: &str, repetitions: usize) {
+            let mut doc = scip::types::Document::new();
+            doc.relative_path = file.into();
+            for _ in 0..repetitions {
+                let mut occ = scip::types::Occurrence::new();
+                occ.symbol = symbol.into();
+                occ.range = vec![0, 0, 3];
+                occ.symbol_roles = scip::types::SymbolRole::Definition as i32;
+                doc.occurrences.push(occ);
+            }
+            let mut shard = scip::types::Index::new();
+            shard.documents.push(doc);
+            fs::write(path, shard.write_to_bytes().unwrap()).unwrap();
+        }
+        fn manifest(cache: &Path) -> (PathBuf, DefinitionManifest) {
+            let name = fs::read_to_string(cache.join("CURRENT")).unwrap();
+            let path = cache.join(name.trim()).join("manifest.json");
+            let data = serde_json::from_reader(File::open(&path).unwrap()).unwrap();
+            (path, data)
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().join("bazel-bin");
+        fs::create_dir(&dir).unwrap();
+        let a = dir.join("a.scip");
+        let b = dir.join("b.scip");
+        write_shard(&a, "java A#", "src/A.java", 1);
+        write_shard(&b, "java B#", "src/B.java", 1);
+        let key = CacheKey::new(temp.path(), &dir, &Config::default()).unwrap();
+        let old = SymbolIndex::load_validated(&dir).unwrap();
+        store_definitions(temp.path(), &dir, &key, &old.shards, &old.index, || true).unwrap();
+        let cache = definition_cache_dir(temp.path());
+        let (_, before) = manifest(&cache);
+        assert!(before.footprints.is_some());
+        assert_eq!(before.provenance_checksum, Some(provenance_checksum(&before).unwrap()));
+        let old_reader = load_definitions(temp.path(), &dir, &key).unwrap().unwrap();
+
+        // Same intern order, but the first shard's bytes and contribution change.
+        write_shard(&a, "java A#", "src/A.java", 2);
+        let changed = SymbolIndex::load_validated(&dir).unwrap();
+        let mask = symbol_index::disk::affected_shard_buckets(
+            before.footprints.as_deref().unwrap(),
+            changed.index.shard_footprints().unwrap(),
+        );
+        store_definitions(temp.path(), &dir, &key, &changed.shards, &changed.index, || true)
+            .unwrap();
+        let (manifest_path, after) = manifest(&cache);
+        assert_eq!(
+            after.build_stats.as_ref().unwrap().skipped_fingerprints,
+            PIECES - mask.count_ones() as usize
+        );
+        assert!(after.build_stats.as_ref().unwrap().skipped_fingerprints > 0);
+        assert_eq!(
+            load_definitions(temp.path(), &dir, &key)
+                .unwrap()
+                .unwrap()
+                .index
+                .definition_sites("java A#")
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(old_reader.index.definition_sites("java B#").unwrap().len(), 1);
+
+        // A corrupted provenance mask must never authorize skipping a bucket.
+        let mut corrupt = after;
+        corrupt.footprints.as_mut().unwrap()[0].bucket_mask = 0;
+        serde_json::to_writer(File::create(manifest_path).unwrap(), &corrupt).unwrap();
+        write_shard(&a, "java A#", "src/A.java", 3);
+        let changed = SymbolIndex::load_validated(&dir).unwrap();
+        store_definitions(temp.path(), &dir, &key, &changed.shards, &changed.index, || true)
+            .unwrap();
+        let (_, after) = manifest(&cache);
+        assert_eq!(after.build_stats.as_ref().unwrap().skipped_fingerprints, 0);
+        assert_eq!(
+            load_definitions(temp.path(), &dir, &key)
+                .unwrap()
+                .unwrap()
+                .index
+                .definition_sites("java A#")
+                .unwrap()
+                .len(),
+            1
+        );
+
+        // New global symbol ordering conservatively falls back to fingerprinting.
+        write_shard(&a, "java C#", "src/A.java", 1);
+        let changed = SymbolIndex::load_validated(&dir).unwrap();
+        store_definitions(temp.path(), &dir, &key, &changed.shards, &changed.index, || true)
+            .unwrap();
+        let (_, after) = manifest(&cache);
+        assert_eq!(after.build_stats.as_ref().unwrap().skipped_fingerprints, 0);
+        let new_reader = load_definitions(temp.path(), &dir, &key).unwrap().unwrap();
+        assert!(new_reader.index.definition_sites("java A#").unwrap().is_empty());
+        assert_eq!(new_reader.index.definition_sites("java C#").unwrap().len(), 1);
+    }
+
+    #[test]
+    fn overlapping_shard_addition_and_removal_preserve_definitions() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().join("bazel-bin");
+        fs::create_dir(&dir).unwrap();
+        let mut doc = scip::types::Document::new();
+        doc.relative_path = "src/Shared.java".into();
+        let mut occurrence = scip::types::Occurrence::new();
+        occurrence.symbol = "java Shared#".into();
+        occurrence.range = vec![0, 0, 3];
+        occurrence.symbol_roles = scip::types::SymbolRole::Definition as i32;
+        doc.occurrences.push(occurrence);
+        let mut shard = scip::types::Index::new();
+        shard.documents.push(doc);
+        let bytes = shard.write_to_bytes().unwrap();
+        let first = dir.join("a.scip");
+        fs::write(&first, &bytes).unwrap();
+        fs::write(dir.join("b.scip"), &bytes).unwrap();
+        let key = CacheKey::new(temp.path(), &dir, &Config::default()).unwrap();
+        let original = SymbolIndex::load_validated(&dir).unwrap();
+        store_definitions(temp.path(), &dir, &key, &original.shards, &original.index, || true)
+            .unwrap();
+        let old_reader = load_definitions(temp.path(), &dir, &key).unwrap().unwrap();
+
+        fs::remove_file(first).unwrap();
+        let removed = SymbolIndex::load_validated(&dir).unwrap();
+        store_definitions(temp.path(), &dir, &key, &removed.shards, &removed.index, || true)
+            .unwrap();
+        fs::write(dir.join("c.scip"), bytes).unwrap();
+        let added = SymbolIndex::load_validated(&dir).unwrap();
+        store_definitions(temp.path(), &dir, &key, &added.shards, &added.index, || true).unwrap();
+        let cache = definition_cache_dir(temp.path());
+        let generation = fs::read_to_string(cache.join("CURRENT")).unwrap();
+        let manifest: DefinitionManifest = serde_json::from_reader(
+            File::open(cache.join(generation.trim()).join("manifest.json")).unwrap(),
+        )
+        .unwrap();
+        assert!(manifest.build_stats.unwrap().skipped_fingerprints > 0);
+        let new_reader = load_definitions(temp.path(), &dir, &key).unwrap().unwrap();
+        for reader in [&old_reader, &new_reader] {
+            let sites = reader.index.definition_sites("java Shared#").unwrap();
+            assert_eq!(sites.len(), 1);
+            assert_eq!(sites[0].path, "src/Shared.java");
+        }
+    }
+
+    #[test]
+    fn symbol_reordering_rechecks_unchanged_files_with_equal_ranges() {
+        fn write(path: &Path, file: &str, symbols: &[&str]) {
+            let mut doc = scip::types::Document::new();
+            doc.relative_path = file.into();
+            for symbol in symbols {
+                let mut occ = scip::types::Occurrence::new();
+                occ.symbol = (*symbol).into();
+                occ.range = vec![0, 0, 3];
+                doc.occurrences.push(occ);
+            }
+            let mut shard = scip::types::Index::new();
+            shard.documents.push(doc);
+            fs::write(path, shard.write_to_bytes().unwrap()).unwrap();
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().join("bazel-bin");
+        fs::create_dir(&dir).unwrap();
+        let first = dir.join("a.scip");
+        let second = dir.join("b.scip");
+        let early_file = "src/Early.java";
+        let unchanged_file = (0..1000)
+            .map(|n| format!("src/Use{n}.java"))
+            .find(|path| {
+                let bucket = symbol_index::disk::bucket(path);
+                bucket != symbol_index::disk::bucket(early_file)
+                    && bucket != symbol_index::disk::bucket("A")
+                    && bucket != symbol_index::disk::bucket("LongSymbolC")
+            })
+            .unwrap();
+        write(&first, early_file, &["A"]);
+        write(&second, &unchanged_file, &["B", "A"]);
+        let key = CacheKey::new(temp.path(), &dir, &Config::default()).unwrap();
+        let old = SymbolIndex::load_validated(&dir).unwrap();
+        assert_eq!(old.index.symbol_at(&unchanged_file, 0, 1), Some("A"));
+        store_definitions(temp.path(), &dir, &key, &old.shards, &old.index, || true).unwrap();
+        write(&first, early_file, &["LongSymbolC"]);
+        let new = SymbolIndex::load_validated(&dir).unwrap();
+        assert_eq!(new.index.symbol_at(&unchanged_file, 0, 1), Some("B"));
+        let mask = symbol_index::disk::affected_shard_buckets(
+            old.index.shard_footprints().unwrap(),
+            new.index.shard_footprints().unwrap(),
+        );
+        assert_eq!(mask & (1u16 << symbol_index::disk::bucket(&unchanged_file)), 0);
+        store_definitions(temp.path(), &dir, &key, &new.shards, &new.index, || true).unwrap();
+        let cache = definition_cache_dir(temp.path());
+        let generation = fs::read_to_string(cache.join("CURRENT")).unwrap();
+        let manifest: DefinitionManifest = serde_json::from_reader(
+            File::open(cache.join(generation.trim()).join("manifest.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(manifest.build_stats.unwrap().skipped_fingerprints, 0);
+        let reader = load_definitions(temp.path(), &dir, &key).unwrap().unwrap();
+        assert_eq!(reader.index.symbol_at(&unchanged_file, 0, 1).unwrap().as_deref(), Some("B"));
     }
 
     #[test]
@@ -674,6 +1053,23 @@ mod tests {
             enclosing: None,
         });
         (temp, dir, key, index)
+    }
+
+    #[test]
+    fn navigation_reuses_only_the_matching_default_tree_without_enabling_builds() {
+        let (temp, dir, mut key, index) = fixture();
+        let root = temp.path().canonicalize().unwrap();
+        key.bazel = Some("custom-bazel".into());
+        key.scip_java = Some("/tools/scip-java".into());
+        key.targets = vec!["//java/...".into()];
+        store(&root, &dir, &key, &[], &index, || true).unwrap();
+        let opts = cached_navigation_options(&root).unwrap();
+        let config = Config::from_initialization_options(Some(&opts));
+        assert!(!config.index.auto);
+        assert_eq!(CacheKey::new(&root, &dir, &config).unwrap(), key);
+        key.output_base = Some("/custom".into());
+        store(&root, &dir, &key, &[], &index, || true).unwrap();
+        assert!(cached_navigation_options(&root).is_none());
     }
 
     #[test]

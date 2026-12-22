@@ -13,11 +13,13 @@ protobuf.workspace = true
 rustc-hash.workspace = true
 rmp-serde.workspace = true
 rusqlite.workspace = true
+sha2.workspace = true
 scip.workspace = true
 serde.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]
+serde_json.workspace = true
 tempfile = "3.24.0"
 
 [lints]

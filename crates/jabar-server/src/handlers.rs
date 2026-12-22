@@ -318,44 +318,93 @@ pub fn find_references(
     client_encoding: ClientEncoding,
     read_file: &impl Fn(&str) -> Option<String>,
 ) -> Option<ReferenceResults> {
+    reference_page(
+        index,
+        relative_path,
+        position,
+        ReferencePage { include_declaration, limit: REFERENCE_LIMIT, after: None },
+        workspace_root,
+        client_encoding,
+        read_file,
+    )
+}
+
+pub(crate) struct ReferencePage {
+    pub include_declaration: bool,
+    pub limit: usize,
+    pub after: Option<usize>,
+}
+
+pub(crate) fn reference_page(
+    index: &SymbolIndex,
+    relative_path: &str,
+    position: LinePosition,
+    page: ReferencePage,
+    workspace_root: &paths::AbsPath,
+    client_encoding: ClientEncoding,
+    read_file: &impl Fn(&str) -> Option<String>,
+) -> Option<ReferenceResults> {
     let cache = SourceCache::new(read_file);
     let symbol = symbol_under_cursor(index, relative_path, position, client_encoding, &cache)?;
+    let declarations =
+        if page.include_declaration { index.definition_sites(&symbol) } else { Vec::new() };
+    let references = index.references(&symbol);
+    let total = declarations.len() + references.len();
+    let here_dir = parent_dir(relative_path);
+    // The ordinal breaks ties exactly as the previous stable sort did. It is
+    // meaningful only within one immutable index and one declaration policy.
+    let candidates = declarations
+        .into_iter()
+        .map(|d| (d.path.as_str(), d.range, d.encoding))
+        .chain(references.map(|r| (r.path, r.range, r.encoding)))
+        .enumerate()
+        .map(|(ordinal, (path, range, encoding))| {
+            let proximity = if path == relative_path {
+                0
+            } else if parent_dir(path) == here_dir {
+                1
+            } else {
+                2
+            };
+            let rank = (proximity, path, range.start_line, range.start_col, ordinal);
+            (rank, range, encoding)
+        });
+    let boundary = match page.after {
+        Some(ordinal) => Some(candidates.clone().nth(ordinal)?.0),
+        None => None,
+    };
 
-    let mut hits: Vec<(&str, symbol_index::Range, symbol_index::PositionEncoding)> = Vec::new();
-    if include_declaration {
-        for def in index.definition_sites(&symbol) {
-            hits.push((def.path.as_str(), def.range, def.encoding));
+    // Discard the worse half each time the buffer fills. Linear selection
+    // keeps the scan O(n) even on late pages, with only O(limit) ranked rows.
+    let mut best = Vec::with_capacity(total.min(2 * page.limit));
+    let mut remaining = 0;
+    for hit in candidates {
+        if boundary.is_some_and(|rank| hit.0 <= rank) {
+            continue;
+        }
+        remaining += 1;
+        best.push(hit);
+        if best.len() == 2 * page.limit {
+            best.select_nth_unstable_by_key(page.limit, |hit| hit.0);
+            best.truncate(page.limit);
         }
     }
-    for reference in index.references(&symbol) {
-        hits.push((reference.path, reference.range, reference.encoding));
-    }
-
-    // Same file first, then same directory, then everything else. A caller
-    // reading a truncated list gets the references nearest what it was looking
-    // at, which is the ordering an agent can act on without re-querying.
-    let here_dir = parent_dir(relative_path);
-    hits.sort_by_key(|(path, range, _)| {
-        let proximity = if *path == relative_path {
-            0
-        } else if parent_dir(path) == here_dir {
-            1
-        } else {
-            2
-        };
-        (proximity, path.to_owned(), range.start_line, range.start_col)
-    });
-
-    let total = hits.len();
-    let locations = hits
+    best.sort_unstable_by_key(|hit| hit.0);
+    best.truncate(page.limit);
+    let next = if remaining > page.limit {
+        let ((_, _, _, _, ordinal), _, _) = best.last()?;
+        Some(*ordinal)
+    } else {
+        None
+    };
+    let locations = best
         .into_iter()
-        .take(REFERENCE_LIMIT)
-        .filter_map(|(path, range, encoding)| {
+        .filter_map(|((_, path, ..), range, encoding)| {
             to_location(path, range, encoding, workspace_root, client_encoding, &cache)
         })
         .collect();
 
-    Some(ReferenceResults { symbol, locations, total })
+    Some(ReferenceResults { symbol, locations, total, next })
 }
 
 pub struct ReferenceResults {
@@ -363,6 +412,7 @@ pub struct ReferenceResults {
     pub locations: Vec<Location>,
     /// How many exist, which may exceed `locations.len()`.
     pub total: usize,
+    pub(crate) next: Option<usize>,
 }
 
 impl ReferenceResults {
