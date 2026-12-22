@@ -29,7 +29,7 @@ This is the reported-scale monolith (6,876 shards) the protocol was written for.
 
 The reproducible way is `nix-shell` from the repo root — [`shell.nix`](../shell.nix)
 pins the Rust 1.97.1 toolchain (rustc/cargo/**clippy**/**rustfmt**/rust-analyzer),
-`jdk21`, and `coursier`, and bootstraps scip-java 0.12.3 on first entry. Both
+`jdk21`, and `coursier`, and bootstraps scip-java 0.13.1 on first entry. Both
 `cargo fmt` and `cargo clippy -D warnings` run there (clippy is clean on the
 harness crates). If you must pin by hand instead:
 
@@ -41,23 +41,23 @@ export PATH="$JAVA_HOME/bin:$PATH"
 
 ### scip-java (for auto-indexing / fresh-build parity)
 
-Not a binary on `PATH`, but coursier and the 0.12.3 artifacts are cached. A
-standalone launcher was bootstrapped to:
+The historical host used a 0.12.3 launcher at the following path. It is not the
+recommended binary for the current bundled aspect:
 
 ```
 /home/sfwork/.local/jabar-bench/bin/scip-java   # scip-java 0.12.3, verified `--version`
 ```
 
-Reproduce with:
+To bootstrap the current launcher manually:
 
 ```sh
 export PATH="/nix/store/sd4ia6jxwjsc2x0wr0qspgvld49ydplq-coursier-2.1.24/bin:$PATH"
-cs bootstrap com.sourcegraph:scip-java_2.13:0.12.3 \
-  -M com.sourcegraph.scip_java.ScipJava \
+cs bootstrap org.scip-code:scip-java:0.13.1 \
+  -M org.scip_code.scip_java.ScipJava \
   -o ~/.local/jabar-bench/bin/scip-java --standalone
 ```
 
-Pass its path to jabar as `index.scipJava` (see the auto-indexing workload).
+Pass the new launcher's path to jabar as `index.scipJava` (see the auto-indexing workload).
 
 ## What the harness adds
 
@@ -200,21 +200,79 @@ server's `reconcile.scan`/`reload.build`/`reload.swap`/`event_loop.heartbeat`
 events by `run_id`. Gate: per-method p95 <250ms, heartbeat lateness p95 <100ms,
 none >250ms late, no timeouts.
 
-### Auto-indexing & fresh-build parity (scip-java)
+### Javac indexing & fresh-build parity (scip-java)
 
-To measure the aspect build and produce a from-scratch parity baseline:
+The Monolith normally uses a mixed ECJ/javac toolchain, while scip-java indexes
+with javac. Pass `--config=local_javac` to the aspect build to bypass ECJ.
+The Monolith's `.bazelrc` defines this configuration: it enables javac and
+header compilation and disables Error Prone. Also pass
+`--repo_env=BAZEL_JAVAC_DISABLE=` because a nonempty disable override takes
+precedence over enabling javac. This configuration is specific to the Monolith.
+
+Some build-tool rules can still select the default ECJ toolchain. For an indexing
+pass that includes those rules, set `JAVAC_TOOLCHAIN` to the workspace label
+for the javac toolchain with Error Prone disabled and pass
+`--extra_toolchains="$JAVAC_TOOLCHAIN"`.
+Use the explicit Error Prone-off variant: the plain `javac:all` toolchain enables
+Error Prone checks independently of the disable flag set by `local_javac`, which
+caused dependency compilation failures during the broad indexing pass. Keep
+these flags consistent between analysis and indexing.
+
+Run from the Bazel workspace root (the directory containing `.bazelrc` and
+`WORKSPACE` or `MODULE.bazel`), which may be below the Git checkout root.
+Use a compatible scip-java executable and JDK as described in the
+[aspect instructions](../crates/build-model/aspects/README.md), rather than the
+historical 0.12.3 launcher recorded earlier in this runbook. Set `SCIP_JAVA` and
+`JAVA_HOME` to their absolute paths. Install the bundled aspect using those
+instructions; the example below assumes the manual `//aspects` location. If
+Jabar has already installed it, use
+`//.jabar/aspects:scip_java.bzl%scip_java_aspect` instead.
+
+Build a small target scope first:
+
+```sh
+cd /path/to/monolith
+./tools/bazel build '//<scoped>/...' \
+  --config=local_javac \
+  --repo_env=BAZEL_JAVAC_DISABLE= \
+  --extra_toolchains="${JAVAC_TOOLCHAIN:?Set the javac toolchain label}" \
+  --aspects=//aspects:scip_java.bzl%scip_java_aspect \
+  --output_groups=scip \
+  --define=java_home="$JAVA_HOME" \
+  --define=scip_java_binary="$SCIP_JAVA" \
+  --keep_going
+```
+
+Use the same javac flags for `aquery` when inspecting the selected target's
+compilation. Check the actual compiler options and generated SCIP configuration
+for ECJ-only flags, and confirm expected nonempty shards were produced.
+`--keep_going` can leave coverage gaps; record failed and skipped targets.
+Also inspect the indexer's diagnostics: scip-java can emit a partial shard and
+return success after javac errors. A successful Bazel action and a nonempty
+`.scip` file do not by themselves establish complete source coverage. Record
+these partial-index targets separately from failed Bazel actions.
+Selecting javac does not guarantee that all sources accepted by ECJ will compile.
+
+Jabar currently has no arbitrary Bazel-arguments initialization option, so the
+baseline above builds explicitly. Once shards exist, return to the Jabar checkout
+and measure serving separately with automatic indexing disabled:
 
 ```sh
 target/release/jabar-bench startup \
   --jabar target/release/jabar --root /path/to/monolith \
-  --init-json '{"index":{"auto":true,"targets":["//<scoped>/..."],
-                "scipJava":"/home/sfwork/.local/jabar-bench/bin/scip-java"}}' \
-  --query Service --expect-min 1 --bench-log /tmp/jabar-bench/monolith-autoindex.jsonl \
-  --run-id monolith-autoindex-001
+  --init-json '{"index":{"auto":false}}' \
+  --query Service --expect-min 1 --bench-log /tmp/jabar-bench/monolith-fresh.jsonl \
+  --run-id monolith-fresh-001
 ```
 
-This emits `index.build`. Scope `targets` — `//...` on the Monolith includes targets
-broken at HEAD, credentialed, or missing toolchains. Compare counts
+Replace `Service` with a known symbol from the indexed scope. If the aspect build
+used a separate `--output_base`, set Jabar's `outputBase` to the same path.
+Discovery loads all shards in that output tree; `index.targets` does not filter
+existing shards. Time the explicit build separately: it does not emit Jabar's
+`index.build` event, which measures only server-initiated indexing.
+
+Keep `//...` optional: it includes targets broken at HEAD, credentialed, or
+missing toolchains. Compare counts
 (shards/definitions/references/occurrences) against a cache-hit process for the
 Phase-4 parity check using `SymbolIndex`'s count methods.
 

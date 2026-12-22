@@ -56,6 +56,19 @@ and an enabled automatic build run after the `initialize` response; check
 
 Turn it on when you would rather wait once than build by hand.
 
+## Bazel flags for Monolith indexing
+
+The Monolith's SCIP aspect build should use `--config=local_javac` to bypass
+ECJ, plus `--repo_env=BAZEL_JAVAC_DISABLE=` to clear an overriding ECJ selection.
+The configuration is defined by the Monolith's `.bazelrc`; it is not a generic
+Bazel configuration for other workspaces.
+
+Jabar currently has no `bazelArgs` initialization option. The `bazel` setting
+names an executable, not a shell command with flags. Build the shards explicitly
+with these flags, then launch Jabar with `index.auto=false` and the same output
+base used for that build. See the
+[monolith indexing recipe](monolith-measurement-runbook.md#javac-indexing--fresh-build-parity-scip-java).
+
 ## `index.targets` — scope large workspaces
 
 The default is `//...` so a small repository works without configuration.

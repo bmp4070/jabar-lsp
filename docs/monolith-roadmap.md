@@ -34,17 +34,27 @@ parity with a fresh shard-built index.
 
 ## 2. Make indexing coverage observable
 
-First verify representative ECJ and javac targets with Bazel `aquery`: record
+For the Monolith indexing baseline, use `--config=local_javac` and
+`--repo_env=BAZEL_JAVAC_DISABLE=` on the Bazel aspect build. The workspace's
+configuration selects javac, bypassing ECJ and its compiler-specific options;
+clearing the disable override matters because it takes precedence over javac
+enablement. Follow the
+[indexing recipe](monolith-measurement-runbook.md#javac-indexing--fresh-build-parity-scip-java)
+and record the flags with the benchmark inputs. Verify the resulting action
+and shard coverage before treating the run as a successful baseline.
+
+Verify representative ECJ and javac targets with Bazel `aquery`: record
 their action mnemonics, `JavaInfo` availability, javac options, JDK/source
 level, generated sources, annotation processors, and actual scip-java
 outcomes. The bundled aspect currently picks only an action named `Javac` and
 passes `compilation.javac_options` to scip-java. A different ECJ action name
 could prevent indexing before invalid flags matter.
 
-Put a narrowly tested option translation in the maintained aspect, or upstream
-it. Avoid a hand-patch to `.jabar/aspects/`: Jabar overwrites that copy when
-running the aspect. Test each excluded option against actual target command
-lines; keep flags required for correct symbols and diagnostics. Include ECJ
+For targets that must retain ECJ, put a narrowly tested option translation in
+the maintained aspect, or upstream it. Avoid a hand-patch to `.jabar/aspects/`:
+Jabar overwrites that copy when running the aspect. Test each excluded option
+against actual target command lines; keep flags required for correct symbols
+and diagnostics. Include ECJ
 and javac targets, mixed builds, generated sources, and targets that ECJ can
 compile but stock javac rejects.
 
@@ -85,10 +95,16 @@ response equivalence with fresh shards.
 
 ## 4. Keep queries and memory usable at scale
 
-`SymbolIndex::search` currently lowercases and scans every definition for
-each query, then sorts all hits. Profile it at millions of definitions and
-introduce a suitable short-name lookup structure or bounded candidate search
-if it misses the query budget. Measure the index's steady and peak memory,
+The [disk-index prototype](../tools/disk-index-prototype/README.md) compares
+SQLite, Fjall, SurrealKV and LMDB on the same position-to-definition queries.
+Use those subset measurements to select experiments. Measure the live server
+separately against the full corpus and the refresh scenarios above.
+
+The LSP search path uses `SymbolIndex::search_limited`: it scans a precomputed
+lowercase name table and retains only the best capped results in a heap. This
+bounds result memory, but still scans every distinct name for each query.
+Profile it at millions of definitions and introduce a persisted prefix or
+substring lookup structure if it misses the query budget. Measure the index's steady and peak memory,
 including duplicated strings, paths, and the cost of a concurrent reload.
 Check reference and call-hierarchy fan-out, result caps, file reads, and
 sorting so truncation reports the true total and does not hide a match that
