@@ -9,9 +9,29 @@ import unittest
 from pathlib import Path
 
 import benchmark
+import publish
+from unittest import mock
 
 
 class LookupTests(unittest.TestCase):
+    def test_reject_empty_partial_or_interrupted_validation(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            rows, queries, expected, target = [root / n for n in ("rows", "queries", "expected", "published")]
+            rows.write_text('["a.java",[0,0,0,1],"A",true,"utf16"]\n')
+            queries.touch()
+            expected.touch()
+            with self.assertRaises(ValueError):
+                publish.publish("sqlite", "unused", rows, queries, expected, target)
+            queries.write_text('["a.java",0,1]\n')
+            expected.write_text("null\n")
+            for result in (mock.Mock(stdout='{"queries":0,"matched":0}'), InterruptedError()):
+                with mock.patch("publish.subprocess.run", side_effect=[mock.Mock(stdout="{}"), result]):
+                    with self.assertRaises((ValueError, InterruptedError)):
+                        publish.publish("sqlite", "unused", rows, queries, expected, target)
+                self.assertFalse(target.exists())
+
+
     @unittest.skipUnless(os.environ.get("JABAR_LMDB_PROTO") and os.environ.get("JABAR_SQLITE_PROTO"), "set both prototype binaries")
     def test_publication_parity_and_corruption_rejection(self):
         rows = [["a.java", [1, 0, 1, 10], "wide", False, "utf16"],
@@ -19,8 +39,11 @@ class LookupTests(unittest.TestCase):
                 ["b.java", [0, 0, 0, 6], "narrow", True, "utf16"],
                 ["c.java", [3, 0, 3, 6], "narrow", True, "utf8"],
                 ["b.java", [0, 0, 0, 6], "narrow", True, "utf16"]]
+        rows.append(["東京.java", [2, 5, 4, 1], "Ä東京", True, "utf16"])
         queries = [["a.java", 1, 3], ["a.java", 1, 5], ["a.java", 1, 10], ["missing.java", 1, 0]]
         expected = [["narrow", [["b.java", 0, 0, 0, 6, "utf16"], ["c.java", 3, 0, 3, 6, "utf8"]]], ["wide", []], None, None]
+        queries.extend([["東京.java", 3, 20], ["東京.java", 4, 1]])
+        expected.extend([["Ä東京", [["東京.java", 2, 5, 4, 1, "utf16"]]], None])
         script = str(Path(__file__).with_name("publish.py"))
         with tempfile.TemporaryDirectory() as d:
             root = Path(d)
@@ -35,6 +58,11 @@ class LookupTests(unittest.TestCase):
                 subprocess.run(cmd, check=True, capture_output=True)
                 subprocess.run([sys.executable, script, "verify", str(target)], check=True, capture_output=True)
                 self.assertNotEqual(subprocess.run(cmd, capture_output=True).returncode, 0)
+                empty = root / "empty"
+                empty.touch()
+                data = target / ("index.sqlite" if engine == "sqlite" else "db")
+                self.assertNotEqual(subprocess.run([os.environ[variable], "run", data, empty, empty],
+                                                   capture_output=True).returncode, 0)
                 manifest = json.loads((target / "manifest.json").read_text())
                 with (target / manifest["files"][0]["path"]).open("r+b") as f:
                     b = f.read(1)

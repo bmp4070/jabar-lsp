@@ -1,6 +1,10 @@
-//! Immutable partitioned SQLite definition cache.
-use crate::{Occurrence, PositionEncoding, Range, SymbolIndex, covers, span_len};
+//! Immutable partitioned SQLite navigation index.
+mod navigation;
+mod segments;
+use crate::{Occurrence, PositionEncoding, Range, SymbolIndex};
+pub use navigation::Query;
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
+pub use segments::{Segments, after_prune, verified_pieces};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::fs::{self, File};
@@ -8,7 +12,7 @@ use std::io::Read;
 use std::path::Path;
 
 const APPLICATION_ID: i64 = 0x4a_42_52_44;
-const FORMAT_VERSION: i64 = 3;
+const FORMAT_VERSION: i64 = 5;
 pub const PIECES: usize = 16;
 const _: () = assert!(PIECES > 0 && PIECES <= u16::BITS as usize);
 
@@ -51,6 +55,8 @@ pub struct DefinitionSite {
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PieceMetadata {
+    #[serde(default)]
+    stamp: Option<segments::Stamp>,
     pub input_checksum: [u8; 32],
     pub checksum: [u8; 32],
     pub bytes: u64,
@@ -100,7 +106,16 @@ fn hash_record(hash: &mut Sha256, tag: u8, key: &str, value: &[u8]) {
     hash.update(value);
 }
 fn encode<T: Serialize + ?Sized>(value: &T) -> Result<Vec<u8>, Error> {
-    rmp_serde::to_vec(value).map_err(|e| Error::Codec(e.to_string()))
+    let bytes = rmp_serde::to_vec(value).map_err(|e| Error::Codec(e.to_string()))?;
+    // 0xc1 is reserved by MessagePack, so raw small rows need no envelope.
+    if bytes.len() >= 256 {
+        let mut compressed = vec![0xc1];
+        compressed.extend(lz4_flex::compress_prepend_size(&bytes));
+        if compressed.len() < bytes.len() {
+            return Ok(compressed);
+        }
+    }
+    Ok(bytes)
 }
 fn packed_file(
     index: &SymbolIndex,
@@ -129,15 +144,27 @@ fn packed_file(
 }
 fn create_piece(
     path: &Path,
+    source: Option<&SymbolIndex>,
     files: &[(String, Vec<u8>)],
     defs: &[(String, Vec<u8>)],
+    extra: &[navigation::Row<'_>],
+    count: usize,
     current: &impl Fn() -> bool,
 ) -> Result<(), Error> {
     let mut db = Connection::open_with_flags(
         path,
         OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_CREATE,
     )?;
-    db.execute_batch("PRAGMA journal_mode=DELETE; PRAGMA synchronous=FULL; CREATE TABLE files(path TEXT PRIMARY KEY,payload BLOB NOT NULL) WITHOUT ROWID; CREATE TABLE definitions(symbol TEXT PRIMARY KEY,payload BLOB NOT NULL) WITHOUT ROWID;")?;
+    // Keep the large payloads out of the navigation key B-tree. A
+    // multi-megabyte posting list in an interior node stalls bulk inserts.
+    db.execute_batch(
+        "PRAGMA journal_mode=DELETE;
+         PRAGMA synchronous=FULL;
+         PRAGMA cache_size=-65536;
+         CREATE TABLE files(path TEXT PRIMARY KEY,payload BLOB NOT NULL) WITHOUT ROWID;
+         CREATE TABLE definitions(id INTEGER PRIMARY KEY,symbol TEXT UNIQUE,payload BLOB NOT NULL,ordinal INTEGER);
+         CREATE TABLE navigation(kind INTEGER,key TEXT,payload BLOB NOT NULL,ordinal INTEGER,PRIMARY KEY(kind,key));"
+    )?;
     let tx = db.transaction()?;
     {
         let mut insert = tx.prepare_cached("INSERT INTO files VALUES(?1,?2)")?;
@@ -149,17 +176,38 @@ fn create_piece(
         }
     }
     {
-        let mut insert = tx.prepare_cached("INSERT INTO definitions VALUES(?1,?2)")?;
+        let mut insert = tx.prepare_cached("INSERT INTO definitions VALUES(?1,?2,?3,?4)")?;
         for (i, (symbol, bytes)) in defs.iter().enumerate() {
             if i.is_multiple_of(10000) && !current() {
                 return Err(Error::Cancelled);
             }
-            insert.execute(params![symbol, bytes])?;
+            insert.execute(params![
+                i as i64 + 1,
+                symbol,
+                bytes,
+                source.and_then(|s| s.symbol_ids.get(symbol))
+            ])?;
         }
     }
     if !current() {
         return Err(Error::Cancelled);
     }
+    {
+        let mut insert = tx.prepare("INSERT INTO navigation VALUES(?1,?2,?3,?4)")?;
+        for (i, navigation::Row(kind, key, bytes)) in extra.iter().enumerate() {
+            if i.is_multiple_of(1000) && !current() {
+                return Err(Error::Cancelled);
+            }
+            insert.execute(params![
+                kind,
+                key,
+                bytes,
+                source.and_then(|s| s.symbol_ids.get(*key))
+            ])?;
+        }
+    }
+    tx.execute_batch("CREATE TABLE stats(n INTEGER NOT NULL)")?;
+    tx.execute("INSERT INTO stats VALUES(?1)", [count as i64])?;
     tx.pragma_update(None, "application_id", APPLICATION_ID)?;
     tx.pragma_update(None, "user_version", FORMAT_VERSION)?;
     tx.commit()?;
@@ -233,6 +281,10 @@ fn reuse_piece(
 
 pub struct DiskDefinitionIndex {
     db: Vec<Connection>,
+    names: Vec<navigation::Catalog>,
+    segments: Option<Segments>,
+    paths: Vec<std::cell::OnceCell<Vec<String>>>,
+    count: usize,
 }
 impl DiskDefinitionIndex {
     /// Builds a new immutable generation. Reuses matching, checksum-verified
@@ -300,6 +352,16 @@ impl DiskDefinitionIndex {
                 defs[part].push(symbol);
             }
         }
+        let mut keys: [Vec<_>; PIECES] = Default::default();
+        for (i, (kind, key)) in navigation::keys(index).enumerate() {
+            if i.is_multiple_of(10000) && !current() {
+                return Err(Error::Cancelled);
+            }
+            let part = bucket(key);
+            if pre_reused[part].is_none() {
+                keys[part].push((kind, key));
+            }
+        }
         let mut result = Vec::with_capacity(PIECES);
         let mut new_piece_bytes = 0u64;
         let skipped_fingerprints = reused_pieces;
@@ -314,7 +376,7 @@ impl DiskDefinitionIndex {
             files[part].sort_unstable();
             defs[part].sort_unstable();
             let mut hash = Sha256::new();
-            hash.update(b"jabar-definition-piece-v3");
+            hash.update(b"jabar-definition-piece-v5");
             let mut file_rows = Vec::with_capacity(files[part].len());
             for (i, path) in files[part].iter().enumerate() {
                 if i.is_multiple_of(1000) && !current() {
@@ -329,18 +391,13 @@ impl DiskDefinitionIndex {
                 if i.is_multiple_of(10000) && !current() {
                     return Err(Error::Cancelled);
                 }
-                let sites: Vec<_> = index
-                    .definition_sites(symbol)
-                    .into_iter()
-                    .map(|d| DefinitionSite {
-                        path: d.path.clone(),
-                        range: d.range,
-                        encoding: d.encoding,
-                    })
-                    .collect();
-                let bytes = encode(&sites)?;
+                let bytes = encode(&index.definition_sites(symbol))?;
                 hash_record(&mut hash, b'd', symbol, &bytes);
                 def_rows.push(((*symbol).clone(), bytes));
+            }
+            let extra = navigation::rows(index, &defs[part], &mut keys[part], false, &current)?;
+            for navigation::Row(kind, key, bytes) in &extra {
+                hash_record(&mut hash, *kind, key, bytes);
             }
             let input_checksum: [u8; 32] = hash.finalize().into();
             let dest = piece_path(path, part);
@@ -364,10 +421,21 @@ impl DiskDefinitionIndex {
                     m
                 }
                 None => {
-                    create_piece(&dest, &file_rows, &def_rows, &current)?;
+                    create_piece(
+                        &dest,
+                        None,
+                        &file_rows,
+                        &def_rows,
+                        &extra,
+                        defs[part]
+                            .iter()
+                            .map(|s| 1 + index.other_definition_sites.get(*s).map_or(0, Vec::len))
+                            .sum(),
+                        &current,
+                    )?;
                     let (bytes, checksum) = file_hash(&dest, &current)?;
                     new_piece_bytes += bytes;
-                    PieceMetadata { input_checksum, checksum, bytes }
+                    PieceMetadata { input_checksum, checksum, bytes, stamp: None }
                 }
             };
             result.push(metadata);
@@ -393,12 +461,20 @@ impl DiskDefinitionIndex {
     ) -> Result<(), Error> {
         Self::create_with_reuse(path, index, None, current).map(|_| ())
     }
+    pub fn definition_count(&self) -> usize {
+        self.count
+    }
     pub fn open(path: &Path) -> Result<Self, Error> {
+        Self::open_parts(path, None)
+    }
+    fn open_parts(path: &Path, segments: Option<Segments>) -> Result<Self, Error> {
+        let n = segments.as_ref().map_or(PIECES, |s| s.ends.len());
         if !path.is_dir() {
             return Err(Error::InvalidFormat);
         }
-        let mut db = Vec::with_capacity(PIECES);
-        for part in 0..PIECES {
+        let mut count = 0;
+        let mut db = Vec::with_capacity(n);
+        for part in 0..n {
             if !piece_path(path, part).is_file() {
                 return Err(Error::InvalidFormat);
             }
@@ -411,41 +487,32 @@ impl DiskDefinitionIndex {
             if app != APPLICATION_ID || version != FORMAT_VERSION {
                 return Err(Error::InvalidFormat);
             }
+            count +=
+                connection.query_row("SELECT n FROM stats", [], |r| r.get::<_, u32>(0))? as usize;
             db.push(connection);
         }
-        Ok(Self { db })
+        if let Some(s) = &segments {
+            count = count
+                .checked_sub(s.duplicates.iter().map(Vec::len).sum())
+                .ok_or(Error::InvalidFormat)?;
+        }
+        Ok(Self {
+            db,
+            names: (0..n).map(|_| Default::default()).collect(),
+            paths: (0..n).map(|_| Default::default()).collect(),
+            count,
+            segments,
+        })
     }
     pub fn symbol_at(&self, path: &str, line: u32, col: u32) -> Result<Option<String>, Error> {
-        let bytes: Option<Vec<u8>> = self.db[bucket(path)]
-            .query_row("SELECT payload FROM files WHERE path=?1", [path], |r| r.get(0))
-            .optional()?;
-        let Some(bytes) = bytes else {
-            return Ok(None);
-        };
-        let packed: PackedFile =
-            rmp_serde::from_slice(&bytes).map_err(|e| Error::Codec(e.to_string()))?;
-        let mut best: Option<Occurrence> = None;
-        for occ in packed.occurrences {
-            if occ.range.start_line > line {
-                break;
-            }
-            if covers(&occ.range, line, col)
-                && best.as_ref().is_none_or(|p| span_len(&occ.range) < span_len(&p.range))
-            {
-                best = Some(occ);
-            }
-        }
-        best.map(|o| packed.symbols.get(o.symbol as usize).cloned().ok_or(Error::InvalidFormat))
-            .transpose()
+        Ok(self.file_view(path)?.symbol_at(path, line, col).map(str::to_owned))
     }
     pub fn definition_sites(&self, symbol: &str) -> Result<Vec<DefinitionSite>, Error> {
-        let bytes: Option<Vec<u8>> = self.db[bucket(symbol)]
-            .query_row("SELECT payload FROM definitions WHERE symbol=?1", [symbol], |r| r.get(0))
-            .optional()?;
-        match bytes {
-            Some(bytes) => rmp_serde::from_slice(&bytes).map_err(|e| Error::Codec(e.to_string())),
-            None => Ok(Vec::new()),
-        }
+        Ok(self
+            .definitions(symbol)?
+            .into_iter()
+            .map(|d| DefinitionSite { path: d.path, range: d.range, encoding: d.encoding })
+            .collect())
     }
     pub fn verify_integrity(&self) -> Result<(), Error> {
         for db in &self.db {
@@ -496,6 +563,80 @@ mod tests {
         let mut result = SymbolIndex::default();
         assert!(result.add_shard(&index.write_to_bytes().unwrap(), "sample"));
         result
+    }
+
+    #[test]
+    fn concurrent_navigation_preserves_unicode_multiline_ranges_and_shadowing() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("pieces");
+        let long = format!("java {}#", "東京".repeat(200));
+        let mut index = sample();
+        let mut doc = Document::new();
+        doc.relative_path = "src/東京.java".into();
+        let mut occ = Occurrence::new();
+        occ.symbol = long.clone();
+        occ.range = vec![2, 4, 4, 1];
+        let mut shard = Index::new();
+        doc.occurrences.push(occ);
+        shard.documents.push(doc);
+        assert!(index.add_shard(&shard.write_to_bytes().unwrap(), "multiline"));
+        let mut def = index.definition("narrow").unwrap().clone();
+        def.name = "Ä東京".into();
+        def.symbol = long.clone();
+        def.implements = vec!["narrow".into()];
+        def.path = "src/東京.java".into();
+        index.insert(def);
+        DiskDefinitionIndex::create_new(&path, &index, || true).unwrap();
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                scope.spawn(|| {
+                    let db = DiskDefinitionIndex::open(&path).unwrap();
+                    let mut view = db.file_view("src/東京.java").unwrap();
+                    assert_eq!(view.symbol_at("src/東京.java", 3, 42), Some(long.as_str()));
+                    assert_eq!(view.symbol_at("src/東京.java", 4, 1), None);
+                    db.load_symbol(&mut view, &long, Query::References).unwrap();
+                    assert_eq!(view.references(&long).next().unwrap().path, "src/東京.java");
+                    let mut impls = SymbolIndex::default();
+                    db.load_symbol(&mut impls, "narrow", Query::Implementations).unwrap();
+                    assert_eq!(impls.implementors("narrow")[0].symbol, long);
+                    for query in ["ä東", "東京", "narrow", "a", ""] {
+                        let hidden = "src/A.java";
+                        let (subset, total) = db.search(query, 1, &[hidden.to_owned()]).unwrap();
+                        let (expected, n) = index.search_limited(query, 1, |d| d.path != hidden);
+                        assert_eq!(total, n);
+                        assert_eq!(
+                            subset.search_limited(query, 1, |_| true).0.first().map(|d| &d.path),
+                            expected.first().map(|d| &d.path)
+                        );
+                    }
+                });
+            }
+        });
+    }
+
+    #[test]
+    fn incoming_and_outgoing_calls_resolve_the_same_sites_as_memory() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("pieces");
+        let mut index = sample();
+        let mut owner = index.definition("narrow").unwrap().clone();
+        owner.symbol = "caller".into();
+        owner.kind = crate::SymbolKind::Method;
+        owner.path = "src/Use.java".into();
+        owner.enclosing = Some(Range { start_line: 0, start_col: 0, end_line: 4, end_col: 0 });
+        index.insert(owner.clone());
+        DiskDefinitionIndex::create_new(&path, &index, || true).unwrap();
+        let disk = DiskDefinitionIndex::open(&path).unwrap();
+        let target = index.definition("narrow").unwrap();
+        let incoming = disk.calls("narrow", &target.path, target.range, true, 100).unwrap();
+        let r = incoming.references("narrow").next().unwrap();
+        assert_eq!(incoming.enclosing_callable(r.path, r.range).unwrap().symbol, "caller");
+        let outgoing = disk.calls("caller", &owner.path, owner.range, false, 100).unwrap();
+        assert_eq!(
+            outgoing.references_within_callable_site(&owner),
+            index.references_within_callable_site(&owner)
+        );
+        assert_eq!(outgoing.definition("narrow").unwrap().path, target.path);
     }
 
     #[test]
@@ -617,9 +758,10 @@ mod tests {
             updated
                 .iter()
                 .zip(&old_pieces)
-                .filter(|(a, b)| a.input_checksum != b.input_checksum)
-                .count(),
-            1
+                .enumerate()
+                .filter_map(|(part, (a, b))| (a.input_checksum != b.input_checksum).then_some(part))
+                .collect::<std::collections::BTreeSet<_>>(),
+            ["new symbol", "src/New.java"].into_iter().map(bucket).collect()
         );
         let new_reader = DiskDefinitionIndex::open(&new_path).unwrap();
         assert!(old_reader.definition_sites("new symbol").unwrap().is_empty());

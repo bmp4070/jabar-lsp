@@ -97,12 +97,13 @@ response equivalence with fresh shards.
 
 The [disk-index prototype](../tools/disk-index-prototype/README.md) compares
 SQLite, Fjall, SurrealKV and LMDB on the same position-to-definition queries.
-Use those subset measurements to select experiments. Measure the live server
-separately against the full corpus and the refresh scenarios above.
+SQLite is the primary Bazel navigation backend. Keep LMDB as a benchmark
+challenger. Repeat the [CLI smoke test](index-cache.md#cli-smoke-test)
+against the complete Bazel output tree and the refresh scenarios above.
 
-The LSP search path uses `SymbolIndex::search_limited`: it scans a precomputed
-lowercase name table and retains only the best capped results in a heap. This
-bounds result memory, but still scans every distinct name for each query.
+SQLite search scans folded names and merges sorted candidates from each
+segment before the server combines the winners with live declarations. The recovery
+path searches the in-memory name table directly.
 Profile it at millions of definitions and introduce a persisted prefix or
 substring lookup structure if it misses the query budget. Measure the index's steady and peak memory,
 including duplicated strings, paths, and the cost of a concurrent reload.

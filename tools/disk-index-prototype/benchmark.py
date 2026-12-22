@@ -74,8 +74,9 @@ def run(db_path, query_path, expected_path):
     opened = time.monotonic()
     queries = [json.loads(line) for line in open(query_path)]
     expected = [json.loads(line) for line in open(expected_path)]
-    if len(queries) != len(expected):
-        raise ValueError("query and expected counts differ")
+    if not queries or len(queries) != len(expected):
+        db.close()
+        raise ValueError("validation requires nonempty paired queries and expected answers")
     first = None
     failures = []
     answered = 0

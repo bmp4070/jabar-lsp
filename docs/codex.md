@@ -27,6 +27,14 @@ root without a marker it also checks immediate child directories for a
 single workspace. Use `jabar --root DIR symbol RetryPolicy` to choose a
 workspace explicitly, especially if the checkout contains several.
 
+On a Bazel workspace, `jabar status` reports `indexBackend` as `sqlite`,
+`memory`, or `none`. Both loaded backends support the same queries. Jabar
+can use an existing memory snapshot during migration. Normal refreshes
+rebuild only the changed ranges of SCIP shards. Upgrading from the old definition-only cache
+requires a one-time rebuild. Check `shardsVerified` separately to see whether
+Jabar has reconciled the complete shard list, including new outputs. Source
+edits still require a new Bazel build for accurate positional lookups.
+
 ### Suggested AGENTS.md entry
 
 ```md

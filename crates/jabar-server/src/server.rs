@@ -213,6 +213,7 @@ struct RefreshResult {
 }
 
 enum RefreshWork {
+    Sqlite(Box<index_cache::DefinitionHit>),
     Unchanged { provenance: Option<CacheKey> },
     Loaded { index: Box<SymbolIndex>, shards: Vec<ShardMetadata>, provenance: Option<CacheKey> },
     Empty { shards: Vec<ShardMetadata>, provenance: Option<CacheKey> },
@@ -229,14 +230,9 @@ struct StartupResult {
     outcome: StartupOutcome,
 }
 
-struct EarlyDefinitionResult {
-    revision: u64,
-    hit: Option<index_cache::DefinitionHit>,
-}
-
 struct DefinitionWriteResult {
     ticket: u64,
-    success: bool,
+    hit: Option<index_cache::DefinitionHit>,
 }
 
 fn startup_watch_dir(discovered: &Discovered) -> Option<&str> {
@@ -246,6 +242,7 @@ fn startup_watch_dir(discovered: &Discovered) -> Option<&str> {
 }
 
 enum StartupOutcome {
+    Sqlite { hit: Box<index_cache::DefinitionHit>, watcher: Result<FileWatcher, String> },
     Loaded { discovered: Box<Discovered>, watcher: Result<FileWatcher, String> },
     NoIndex,
     Failed(String),
@@ -411,7 +408,15 @@ fn load_validated_generation_from(
 }
 
 fn discover_index(root: &AbsPath, config: &Config) -> Option<Discovered> {
-    if let Some(dir) = bazel_index_dir(root, config) {
+    discover_at(root, config, bazel_index_dir(root, config))
+}
+
+fn discover_at(
+    root: &AbsPath,
+    config: &Config,
+    dir: Option<paths::Utf8PathBuf>,
+) -> Option<Discovered> {
+    if let Some(dir) = dir {
         let path = Path::new(dir.as_str());
         let key_timer = crate::bench::start();
         let key = CacheKey::new(Path::new(root.as_str()), path, config).ok();
@@ -650,9 +655,7 @@ pub struct Server {
     startup_running: bool,
     startup_state: &'static str,
     startup_error: Option<String>,
-    early_definition_tx: Sender<EarlyDefinitionResult>,
-    early_definition_rx: Receiver<EarlyDefinitionResult>,
-    early_definitions: Option<index_cache::DefinitionHit>,
+    sqlite: Option<index_cache::DefinitionHit>,
     definition_write_scheduled: bool,
     definition_write_tx: Sender<DefinitionWriteResult>,
     definition_write_rx: Receiver<DefinitionWriteResult>,
@@ -669,10 +672,26 @@ impl Server {
             return;
         };
         let config = self.config.clone();
-        let early_root = root.clone();
-        let early_config = config.clone();
         self.schedule_startup_work(move || {
-            let mut discovered = discover_index(&root, &config);
+            let output = bazel_index_dir(&root, &config);
+            if let Some(dir) = &output {
+                let workspace = Path::new(root.as_str());
+                let dir = Path::new(dir.as_str());
+                if let Ok(key) = CacheKey::new(workspace, dir, &config) {
+                    match index_cache::startup_segments(workspace, dir, &key) {
+                        Ok(Some(hit)) => {
+                            let watcher =
+                                FileWatcher::spawn(None, Some(&root)).map_err(|e| e.to_string());
+                            if hit.key.still_current(workspace, dir) {
+                                return Ok(StartupOutcome::Sqlite { hit: Box::new(hit), watcher });
+                            }
+                        }
+                        Err(err) => tracing::warn!(%err,"SQLite unavailable, restoring snapshot"),
+                        Ok(None) => {}
+                    }
+                }
+            }
+            let mut discovered = discover_at(&root, &config, output);
             if discovered.is_none() && config.index.auto {
                 build_index(&root, &config)?;
                 discovered = discover_index(&root, &config);
@@ -699,25 +718,6 @@ impl Server {
             }
             Ok(StartupOutcome::Loaded { discovered: Box::new(discovered), watcher })
         });
-        if self.startup_running {
-            let revision = self.refresh_revision;
-            let tx = self.early_definition_tx.clone();
-            std::thread::spawn(move || {
-                let hit = bazel_index_dir(&early_root, &early_config).and_then(|dir| {
-                    let root = Path::new(early_root.as_str());
-                    let dir = Path::new(dir.as_str());
-                    let key = CacheKey::new(root, dir, &early_config).ok()?;
-                    match index_cache::load_definitions(root, dir, &key) {
-                        Ok(hit) => hit,
-                        Err(err) => {
-                            tracing::warn!(%err, "early definition cache unavailable");
-                            None
-                        }
-                    }
-                });
-                let _ = tx.send(EarlyDefinitionResult { revision, hit });
-            });
-        }
     }
 
     fn schedule_startup_work(
@@ -750,6 +750,14 @@ impl Server {
                     outcome: Some("ok"),
                     ..Default::default()
                 },
+                StartupOutcome::Sqlite { hit, .. } => crate::bench::Fields {
+                    generation: Some(revision),
+                    cache_hit: Some(!hit.reconciled),
+                    shards: Some(hit.shards.len()),
+                    definitions: Some(hit.index.definition_count()),
+                    outcome: Some("sqlite"),
+                    ..Default::default()
+                },
                 StartupOutcome::NoIndex => crate::bench::Fields {
                     generation: Some(revision),
                     outcome: Some("no-index"),
@@ -767,7 +775,6 @@ impl Server {
     }
 
     fn on_startup_result(&mut self, result: StartupResult) {
-        self.early_definitions = None;
         if !self.startup_running || result.revision != self.refresh_revision {
             if self.startup_running {
                 self.startup_running = false;
@@ -796,6 +803,37 @@ impl Server {
                 self.stale_documents.extend(stale_during_startup);
                 self.startup_state = "ready";
             }
+            StartupOutcome::Sqlite { hit, watcher } => {
+                let root = PathBuf::from(
+                    self.workspace_root.as_ref().expect("startup workspace").as_str(),
+                );
+                self.index_dir = Some(
+                    paths::Utf8PathBuf::from_path_buf(hit.dir.clone())
+                        .expect("UTF-8 Bazel directory"),
+                );
+                self.cache = Some(CacheState {
+                    root,
+                    dir: hit.dir.clone(),
+                    key: hit.key.clone(),
+                    shards: hit.shards.clone(),
+                });
+                self.index_shards = Some(hit.shards.clone());
+                self.provenance = Some(hit.key.clone());
+                self.cache_hit = !hit.reconciled;
+                self.shards_verified = hit.reconciled;
+                self.refresh_intent =
+                    if hit.reconciled { RefreshIntent::Idle } else { RefreshIntent::Retry };
+                self.definition_write_scheduled = true;
+                self.sqlite = Some(*hit);
+                self.startup_state = "ready";
+                match watcher {
+                    Ok(watcher) => self.watcher = Some(watcher),
+                    Err(err) => tracing::warn!(%err,"workspace watcher unavailable"),
+                }
+                if !self.shards_verified {
+                    self.schedule_index_refresh(false, false);
+                }
+            }
             StartupOutcome::NoIndex => {
                 self.startup_state = "no-index";
                 tracing::info!("no index found; run the SCIP aspect or call `jabar/loadIndex`");
@@ -808,32 +846,6 @@ impl Server {
         }
         self.schedule_queued_refresh();
         self.finish_startup_requests();
-    }
-
-    fn on_early_definition_result(&mut self, result: EarlyDefinitionResult) {
-        if !self.startup_running
-            || result.revision != self.refresh_revision
-            || self.index.is_some()
-            || self.refresh_again
-            || self.provenance_stale
-            || self.refresh_intent == RefreshIntent::AwaitingBuild
-        {
-            return;
-        }
-        let Some(hit) = result.hit else { return };
-        let Some(root) = self.workspace_root.as_ref() else { return };
-        if !hit.key.still_current(Path::new(root.as_str()), &hit.dir) {
-            return;
-        }
-        self.early_definitions = Some(hit);
-        let pending = std::mem::take(&mut self.pending_startup_requests);
-        for request in pending {
-            if request.method == lsp_types::request::GotoDefinition::METHOD {
-                self.on_request(request);
-            } else {
-                self.pending_startup_requests.push(request);
-            }
-        }
     }
 
     fn retire_startup_outcome(&self, outcome: StartupOutcome) {
@@ -859,7 +871,6 @@ impl Server {
         let (refresh_tx, refresh_rx) = crossbeam_channel::unbounded();
         let (explicit_load_tx, explicit_load_rx) = crossbeam_channel::unbounded();
         let (startup_tx, startup_rx) = crossbeam_channel::bounded(1);
-        let (early_definition_tx, early_definition_rx) = crossbeam_channel::bounded(1);
         let (definition_write_tx, definition_write_rx) = crossbeam_channel::unbounded();
         let (retire_tx, retire_rx): (Sender<RetiredIndex>, Receiver<RetiredIndex>) =
             crossbeam_channel::unbounded();
@@ -924,9 +935,7 @@ impl Server {
             startup_running: false,
             startup_state: "unavailable",
             startup_error: None,
-            early_definition_tx,
-            early_definition_rx,
-            early_definitions: None,
+            sqlite: None,
             definition_write_scheduled: false,
             definition_write_tx,
             definition_write_rx,
@@ -1002,13 +1011,9 @@ impl Server {
                     }
                     continue;
                 },
-                recv(self.early_definition_rx) -> result => {
-                    if let Ok(result) = result { self.on_early_definition_result(result); }
-                    continue;
-                },
                 recv(self.definition_write_rx) -> result => {
-                    if let Ok(result) = result && result.ticket == self.cache_epoch.load(Ordering::SeqCst) && !result.success {
-                        self.definition_write_scheduled = false;
+                    if let Ok(result) = result {
+                        self.on_definition_write(result);
                     }
                     continue;
                 },
@@ -1041,7 +1046,7 @@ impl Server {
                         tracing::info!("client requested shutdown");
                         self.cancel_explicit_load("server is shutting down");
                         self.cancel_startup();
-                        self.early_definitions = None;
+                        self.sqlite = None;
                         self.shutdown_requested = true;
                         self.finish_startup_requests();
                         self.send(Response::new_ok(request.id, ()).into());
@@ -1084,7 +1089,7 @@ impl Server {
             return;
         }
         if self.cache.is_some() || self.refresh_intent == RefreshIntent::Retry {
-            self.schedule_index_refresh(false, self.index.is_none());
+            self.schedule_index_refresh(false, !self.has_index());
         }
     }
 
@@ -1092,15 +1097,14 @@ impl Server {
     fn on_file_change(&mut self, change: Change) {
         match change {
             Change::Index => {
-                self.early_definitions = None;
                 tracing::info!("shards changed on disk; scheduling an index reload");
                 let force =
-                    self.refresh_intent == RefreshIntent::AwaitingBuild || self.index.is_none();
+                    self.refresh_intent == RefreshIntent::AwaitingBuild || !self.has_index();
                 self.refresh_intent = RefreshIntent::Retry;
                 self.schedule_index_refresh(true, force);
             }
             Change::Workspace => {
-                self.early_definitions = None;
+                self.sqlite = None;
                 // A branch switch invalidates the index without necessarily
                 // rewriting any shard: the shards on disk now describe the old
                 // tree. Nothing can be reloaded that would be right, so the
@@ -1118,14 +1122,13 @@ impl Server {
                 self.notify_index_stale();
             }
             Change::WatcherError => {
-                self.early_definitions = None;
                 tracing::warn!("watcher may have dropped events; validating the current index");
                 if self.refresh_intent == RefreshIntent::AwaitingBuild {
                     return;
                 }
                 self.shards_verified = false;
                 self.refresh_intent = RefreshIntent::Retry;
-                self.schedule_index_refresh(true, self.index.is_none());
+                self.schedule_index_refresh(true, !self.has_index());
             }
         }
     }
@@ -1139,6 +1142,9 @@ impl Server {
         let provenance_stale = self.provenance_stale;
         let root = self.workspace_root.as_ref().map(|root| PathBuf::from(root.as_str()));
         let config = self.config.clone();
+        let managed = self.cache.is_some();
+        let epoch = self.cache_epoch.clone();
+        let ticket = epoch.load(Ordering::SeqCst);
         self.schedule_refresh(changed, move || {
             let provenance = if provenance_stale {
                 root.as_deref().map(|root| CacheKey::new(root, &dir, &config)).transpose()?
@@ -1165,6 +1171,15 @@ impl Server {
                     return Err(std::io::Error::other("workspace moved during index validation"));
                 }
                 return Ok(RefreshWork::Unchanged { provenance });
+            }
+            if managed
+                && !shards.is_empty()
+                && let (Some(root), Some(key)) = (root.as_deref(), provenance.as_ref())
+            {
+                let hit = index_cache::refresh_segments(root, &dir, key, &shards, || {
+                    epoch.load(Ordering::SeqCst) == ticket
+                })?;
+                return Ok(RefreshWork::Sqlite(Box::new(hit)));
             }
             let build_timer = crate::bench::start();
             let loaded =
@@ -1230,7 +1245,7 @@ impl Server {
         self.end_progress(progress);
         if result.revision == self.refresh_revision {
             match result.result {
-                Ok(RefreshWork::Unchanged { provenance }) if self.index.is_some() => {
+                Ok(RefreshWork::Unchanged { provenance }) if self.has_index() => {
                     self.update_provenance(provenance);
                     self.shards_verified = true;
                     self.refresh_intent = RefreshIntent::Idle;
@@ -1255,6 +1270,22 @@ impl Server {
                     self.refresh_intent = RefreshIntent::Idle;
                     self.cache_epoch.fetch_add(1, Ordering::SeqCst);
                     self.notify_index_stale();
+                }
+                Ok(RefreshWork::Sqlite(hit)) => {
+                    self.cache_epoch.fetch_add(1, Ordering::SeqCst);
+                    self.retire_current_index();
+                    self.reference_cursor_keys = RandomState::new();
+                    self.index_shards = Some(hit.shards.clone());
+                    if let Some(cache) = &mut self.cache {
+                        cache.shards = hit.shards.clone();
+                    }
+                    self.update_provenance(Some(hit.key.clone()));
+                    self.sqlite = Some(*hit);
+                    self.refresh_document_freshness();
+                    self.cache_hit = false;
+                    self.shards_verified = true;
+                    self.definition_write_scheduled = true;
+                    self.refresh_intent = RefreshIntent::Idle;
                 }
                 Ok(RefreshWork::Loaded { index, shards, provenance }) => {
                     let swap_timer = crate::bench::start();
@@ -1402,7 +1433,7 @@ impl Server {
             } else {
                 outer
             };
-            self.validate_early_index(&request);
+
             if self.waits_for_startup(&request) {
                 return Err(RequestError::new(ErrorCode::RequestFailed, DAEMON_WAIT.to_owned()));
             }
@@ -1413,11 +1444,12 @@ impl Server {
         self.encoding = PositionEncoding::Utf16;
         let response = match outcome {
             Ok(Ok(value)) => Response::new_ok(id, value),
-            Ok(Err(err)) if err.retry_when_full && self.startup_running => {
-                self.early_definitions = None;
-                Response::new_err(id, ErrorCode::RequestFailed as i32, DAEMON_WAIT.to_owned())
+            Ok(Err(err)) => {
+                if err.sqlite_failed {
+                    self.recover_sqlite();
+                }
+                Response::new_err(id, err.code as i32, err.message)
             }
-            Ok(Err(err)) => Response::new_err(id, err.code as i32, err.message),
             Err(_) => Response::new_err(
                 id,
                 ErrorCode::InternalError as i32,
@@ -1427,26 +1459,46 @@ impl Server {
         self.send(response.into());
     }
 
-    fn validate_early_index(&mut self, request: &Request) {
-        if request.method == lsp_types::request::GotoDefinition::METHOD
-            && let (Some(hit), Some(root)) = (&self.early_definitions, &self.workspace_root)
-            && !hit.key.still_current(Path::new(root.as_str()), &hit.dir)
-        {
-            self.early_definitions = None;
+    fn position_view(
+        &self,
+        relative: &str,
+        position: crate::line_index::LinePosition,
+        read: &impl Fn(&str) -> Option<String>,
+        query: symbol_index::disk::Query,
+    ) -> Result<Arc<SymbolIndex>, RequestError> {
+        if let Some(hit) = &self.sqlite {
+            return Ok(Arc::new(handlers::disk_view(
+                &hit.index,
+                relative,
+                position,
+                self.encoding,
+                read,
+                query,
+            )?));
         }
+        self.index.clone().ok_or_else(|| self.index_not_ready())
+    }
+
+    fn has_index(&self) -> bool {
+        self.index.is_some() || self.sqlite.is_some()
+    }
+
+    fn recover_sqlite(&mut self) {
+        self.sqlite = None;
+        self.definition_write_scheduled = false;
+        self.shards_verified = false;
+        self.refresh_intent = RefreshIntent::Retry;
+        self.schedule_index_refresh(true, true);
     }
 
     fn waits_for_startup(&self, request: &Request) -> bool {
         !self.shutdown_requested
             && self.startup_running
-            && self.index.is_none()
+            && !self.has_index()
             && is_index_query(&request.method)
-            && !(request.method == lsp_types::request::GotoDefinition::METHOD
-                && self.early_definitions.is_some())
     }
 
     fn on_request(&mut self, request: Request) {
-        self.validate_early_index(&request);
         // Bound the queue so a noisy client cannot consume unbounded memory.
         if self.waits_for_startup(&request) {
             if self.pending_startup_requests.len() < 128 {
@@ -1501,11 +1553,6 @@ impl Server {
             return;
         }
 
-        let retry = (self.startup_running
-            && self.index.is_none()
-            && self.early_definitions.is_some()
-            && request.method == lsp_types::request::GotoDefinition::METHOD)
-            .then(|| request.clone());
         // A handler that unwinds must not take the session with it, and the
         // client is still owed a response.
         let outcome = std::panic::catch_unwind(AssertUnwindSafe(|| self.dispatch(request)));
@@ -1513,14 +1560,8 @@ impl Server {
         let response = match outcome {
             Ok(Ok(value)) => Response::new_ok(id, value),
             Ok(Err(err)) => {
-                if err.retry_when_full
-                    && self.pending_startup_requests.len() < 128
-                    && let Some(request) = retry
-                {
-                    tracing::warn!(%err, "early definition cache failed; waiting for the full index");
-                    self.early_definitions = None;
-                    self.pending_startup_requests.push(request);
-                    return;
+                if err.sqlite_failed {
+                    self.recover_sqlite();
                 }
                 tracing::warn!(%err, "request failed");
                 Response::new_err(id, err.code as i32, err.message)
@@ -1644,8 +1685,24 @@ impl Server {
         }
     }
 
-    /// Build once per verified generation off the event loop. A subsequent
-    /// process can use it while the complete index is still being restored.
+    fn on_definition_write(&mut self, result: DefinitionWriteResult) {
+        if result.ticket != self.cache_epoch.load(Ordering::SeqCst) {
+            return;
+        }
+        if let Some(hit) = result.hit
+            && self.index_shards.as_ref() == Some(&hit.shards)
+            && self.provenance.as_ref() == Some(&hit.key)
+            && self.index.is_some()
+        {
+            // The generation is unchanged, so existing reference cursors remain valid.
+            self.retire_current_index();
+            self.sqlite = Some(hit);
+        } else {
+            self.definition_write_scheduled = false;
+        }
+    }
+
+    /// Publish, verify and reopen off the event loop before retiring the RAM index.
     fn schedule_definition_cache_write(&mut self) {
         if self.definition_write_scheduled || !self.shards_verified {
             return;
@@ -1668,11 +1725,15 @@ impl Server {
                 Ok(()) => tracing::info!("definition cache published"),
                 Err(err) => tracing::debug!(%err, "definition cache was not published"),
             }
-            let _ = tx.send(DefinitionWriteResult { ticket, success: result.is_ok() });
+            let hit = result.ok().and_then(|_| {
+                index_cache::load_definitions(&cache.root, &cache.dir, &cache.key).ok().flatten()
+            });
+            let _ = tx.send(DefinitionWriteResult { ticket, hit });
         });
     }
 
     fn replace_index(&mut self, index: Arc<SymbolIndex>) {
+        self.sqlite = None;
         self.reference_cursor_keys = RandomState::new();
         if let Some(retired) = self.index.replace(index) {
             self.retire_index(retired);
@@ -1680,6 +1741,7 @@ impl Server {
     }
 
     fn retire_current_index(&mut self) {
+        self.sqlite = None;
         if let Some(retired) = self.index.take() {
             self.retire_index(retired);
         }
@@ -1960,7 +2022,7 @@ impl Server {
         if self.refresh_again {
             self.refresh_again = false;
             if self.refresh_intent != RefreshIntent::AwaitingBuild {
-                self.schedule_index_refresh(false, self.index.is_none());
+                self.schedule_index_refresh(false, !self.has_index());
             }
         }
     }
@@ -1978,7 +2040,7 @@ impl Server {
         // No index is not the same answer as no matches. Returning `[]` here
         // would tell the client the symbol does not exist, which it cannot
         // distinguish and would act on.
-        if self.index.is_none() || self.workspace_root.is_none() {
+        if !self.has_index() || self.workspace_root.is_none() {
             guard.finish(handlers::index_unavailable_outcome());
             return Err(self.index_not_ready());
         }
@@ -2021,9 +2083,15 @@ impl Server {
             .collect();
         let shadowed: Vec<String> = shadowed_set.into_iter().collect();
 
-        let index = self.index.as_ref().expect("resolve_query established there is one");
+        let disk = self
+            .sqlite
+            .as_ref()
+            .map(|h| h.index.search(&params.query, handlers::SEARCH_LIMIT, &shadowed))
+            .transpose()?;
+        let index =
+            disk.as_ref().map(|(i, _)| i).or(self.index.as_deref()).expect("active backend");
         let read = file_reader(&self.documents, &root);
-        let results = handlers::workspace_symbol_with(
+        let mut results = handlers::workspace_symbol_with(
             index,
             &live,
             &shadowed,
@@ -2033,6 +2101,9 @@ impl Server {
             read,
         );
 
+        if let Some((view, total)) = disk {
+            results.total += total - view.definition_count();
+        }
         guard.finish(results.outcome());
         Ok(serde_json::to_value(results.symbols)?)
     }
@@ -2048,67 +2119,7 @@ impl Server {
         let mut guard = self.telemetry.start(telemetry::Op::GoToDefinition);
         guard.at_revision(self.vfs.revision().as_u64());
 
-        if self.index.is_none() {
-            let Some(hit) = self.early_definitions.as_ref() else {
-                return Err(self.refuse(&mut guard, &doc.text_document.uri));
-            };
-            let Some(root) = self.workspace_root.as_ref() else {
-                return Err(self.refuse(&mut guard, &doc.text_document.uri));
-            };
-            let relative = uri::vfs_path(&doc.text_document.uri)
-                .ok()
-                .and_then(|p| {
-                    let abs = p.as_real()?;
-                    Some(abs.strip_prefix(root)?.as_str().to_owned())
-                })
-                .ok_or_else(|| {
-                    RequestError::new(
-                        ErrorCode::InvalidParams,
-                        "document is not inside the workspace".to_owned(),
-                    )
-                })?;
-            self.require_current_document(&mut guard, &relative, root)?;
-            let position =
-                crate::line_index::LinePosition::new(doc.position.line, doc.position.character);
-            let read = file_reader(&self.documents, root);
-            let result = handlers::goto_definition_disk(
-                &hit.index,
-                &relative,
-                position,
-                root,
-                self.encoding,
-                &read,
-            )
-            .map_err(|err| {
-                guard.mark_failed(telemetry::Failure::Io);
-                RequestError {
-                    code: ErrorCode::RequestFailed,
-                    message: format!("definition cache read failed: {err}"),
-                    retry_when_full: true,
-                }
-            })?;
-            return match result {
-                Some(found) => {
-                    guard.finish(telemetry::Outcome::answered(found.locations.len()));
-                    let response = if found.locations.len() == 1 {
-                        lsp_types::GotoDefinitionResponse::Scalar(
-                            found.locations.into_iter().next().unwrap(),
-                        )
-                    } else {
-                        lsp_types::GotoDefinitionResponse::Array(found.locations)
-                    };
-                    Ok(serde_json::to_value(response)?)
-                }
-                None => {
-                    guard.finish(telemetry::Outcome::Empty {
-                        reason: telemetry::EmptyReason::NoMatch,
-                    });
-                    Ok(serde_json::Value::Null)
-                }
-            };
-        }
-
-        let Some((index, root, relative)) = self.resolve_query(&doc.text_document.uri) else {
+        let Some((root, relative)) = self.resolve_query(&doc.text_document.uri) else {
             let err = self.refuse(&mut guard, &doc.text_document.uri);
             return Err(err);
         };
@@ -2116,6 +2127,13 @@ impl Server {
         let position =
             crate::line_index::LinePosition::new(doc.position.line, doc.position.character);
         let read = file_reader(&self.documents, root);
+        let view = self.position_view(
+            &relative,
+            position,
+            &read,
+            symbol_index::disk::Query::Declarations,
+        )?;
+        let index = &view;
 
         match handlers::goto_definition(index, &relative, position, root, self.encoding, &read) {
             Some(found) => {
@@ -2167,7 +2185,7 @@ impl Server {
         let mut guard = self.telemetry.start(telemetry::Op::FindReferences);
         guard.at_revision(self.vfs.revision().as_u64());
 
-        let Some((index, root, relative)) = self.resolve_query(&doc.text_document.uri) else {
+        let Some((root, relative)) = self.resolve_query(&doc.text_document.uri) else {
             let err = self.refuse(&mut guard, &doc.text_document.uri);
             return Err(err);
         };
@@ -2175,6 +2193,9 @@ impl Server {
         let position =
             crate::line_index::LinePosition::new(doc.position.line, doc.position.character);
         let read = file_reader(&self.documents, root);
+        let view =
+            self.position_view(&relative, position, &read, symbol_index::disk::Query::References)?;
+        let index = &view;
 
         let results = handlers::reference_page(
             index,
@@ -2243,7 +2264,7 @@ impl Server {
         let mut guard = self.telemetry.start(telemetry::Op::Hover);
         guard.at_revision(self.vfs.revision().as_u64());
 
-        let Some((index, root, relative)) = self.resolve_query(&doc.text_document.uri) else {
+        let Some((root, relative)) = self.resolve_query(&doc.text_document.uri) else {
             let err = self.refuse(&mut guard, &doc.text_document.uri);
             return Err(err);
         };
@@ -2251,6 +2272,13 @@ impl Server {
         let position =
             crate::line_index::LinePosition::new(doc.position.line, doc.position.character);
         let read = file_reader(&self.documents, root);
+        let view = self.position_view(
+            &relative,
+            position,
+            &read,
+            symbol_index::disk::Query::Declarations,
+        )?;
+        let index = &view;
 
         match handlers::hover(index, &relative, position, self.encoding, &read) {
             Some(hover) => {
@@ -2276,7 +2304,7 @@ impl Server {
         let mut guard = self.telemetry.start(telemetry::Op::GoToImplementation);
         guard.at_revision(self.vfs.revision().as_u64());
 
-        let Some((index, root, relative)) = self.resolve_query(&doc.text_document.uri) else {
+        let Some((root, relative)) = self.resolve_query(&doc.text_document.uri) else {
             let err = self.refuse(&mut guard, &doc.text_document.uri);
             return Err(err);
         };
@@ -2284,6 +2312,13 @@ impl Server {
         let position =
             crate::line_index::LinePosition::new(doc.position.line, doc.position.character);
         let read = file_reader(&self.documents, root);
+        let view = self.position_view(
+            &relative,
+            position,
+            &read,
+            symbol_index::disk::Query::Implementations,
+        )?;
+        let index = &view;
 
         match handlers::goto_implementation(index, &relative, position, root, self.encoding, &read)
         {
@@ -2313,7 +2348,7 @@ impl Server {
         // Resolve to owned values first: parsing needs `&mut self`, and a
         // borrow of the index would still be alive otherwise.
         let (root, relative) = {
-            let Some((_, root, relative)) = self.resolve_query(&params.text_document.uri) else {
+            let Some((root, relative)) = self.resolve_query(&params.text_document.uri) else {
                 let err = self.refuse(&mut guard, &params.text_document.uri);
                 return Err(err);
             };
@@ -2340,7 +2375,10 @@ impl Server {
             None
         };
 
-        let index = self.index.as_ref().expect("resolve_query established there is one");
+        let live = match (live, self.sqlite.as_ref()) {
+            (None, Some(hit)) => Some(hit.index.outline(&relative)?),
+            (live, _) => live,
+        };
         let read = file_reader(&self.documents, &root);
         let symbols = match &live {
             Some(defs) => {
@@ -2349,7 +2387,12 @@ impl Server {
             }
             // Only a closed file may fall back to the built index. An empty or
             // temporarily unparseable open buffer is still authoritative.
-            None => handlers::document_symbols(index, &relative, self.encoding, &read),
+            None => handlers::document_symbols(
+                self.index.as_deref().expect("memory backend"),
+                &relative,
+                self.encoding,
+                &read,
+            ),
         };
 
         if symbols.is_empty() {
@@ -2415,7 +2458,7 @@ impl Server {
         let mut guard = self.telemetry.start(telemetry::Op::PrepareCallHierarchy);
         guard.at_revision(self.vfs.revision().as_u64());
 
-        let Some((index, root, relative)) = self.resolve_query(&doc.text_document.uri) else {
+        let Some((root, relative)) = self.resolve_query(&doc.text_document.uri) else {
             let err = self.refuse(&mut guard, &doc.text_document.uri);
             return Err(err);
         };
@@ -2423,6 +2466,13 @@ impl Server {
         let position =
             crate::line_index::LinePosition::new(doc.position.line, doc.position.character);
         let read = file_reader(&self.documents, root);
+        let view = self.position_view(
+            &relative,
+            position,
+            &read,
+            symbol_index::disk::Query::Declarations,
+        )?;
+        let index = &view;
 
         match handlers::prepare_call_hierarchy(
             index,
@@ -2466,7 +2516,7 @@ impl Server {
         let mut guard = self.telemetry.start(op);
         guard.at_revision(self.vfs.revision().as_u64());
 
-        let Some((index, root, relative)) = self.resolve_query(&params.item.uri) else {
+        let Some((root, relative)) = self.resolve_query(&params.item.uri) else {
             let err = self.refuse(&mut guard, &params.item.uri);
             return Err(err);
         };
@@ -2480,6 +2530,20 @@ impl Server {
                 "the call hierarchy item did not come from `prepareCallHierarchy`".to_owned(),
             ));
         };
+        let view = self
+            .sqlite
+            .as_ref()
+            .map(|hit| {
+                hit.index.calls(
+                    &site.symbol,
+                    &site.path,
+                    site.range,
+                    matches!(direction, CallDirection::Incoming),
+                    handlers::CALL_HIERARCHY_LIMIT,
+                )
+            })
+            .transpose()?;
+        let index = view.as_ref().or(self.index.as_deref()).expect("active backend");
         if site.path != relative
             || index.definition_site(&site.symbol, &site.path, site.range).is_none()
         {
@@ -2506,23 +2570,25 @@ impl Server {
         Ok(value)
     }
 
-    /// The index, workspace root, and workspace-relative path for a query.
+    /// The workspace root and relative path for a query with an active index.
     ///
     /// `None` when there is no index, or the URI is not a real path under the
     /// workspace. The caller turns that into a refusal rather than an empty
     /// answer.
-    fn resolve_query(&self, uri: &lsp_types::Url) -> Option<(&SymbolIndex, &AbsPathBuf, String)> {
-        let index = self.index.as_ref()?;
+    fn resolve_query(&self, uri: &lsp_types::Url) -> Option<(&AbsPathBuf, String)> {
+        if !self.has_index() {
+            return None;
+        }
         let root = self.workspace_root.as_ref()?;
         let path = uri::vfs_path(uri).ok()?;
         let abs = path.as_real()?.clone();
         let relative = abs.strip_prefix(root)?.as_str().to_owned();
-        Some((index, root, relative))
+        Some((root, relative))
     }
 
     /// Records the refusal and builds the error the client sees.
     fn refuse(&self, guard: &mut telemetry::InFlight<'_>, uri: &lsp_types::Url) -> RequestError {
-        if self.index.is_none() {
+        if !self.has_index() {
             guard.mark_failed(telemetry::Failure::IndexUnavailable);
             self.index_not_ready()
         } else {
@@ -2657,7 +2723,7 @@ impl Server {
         // up and reproducing.
         tracing::info!(
             uri = %doc.uri,
-            indexed = self.index.as_ref().is_some_and(|i| !i.is_empty()),
+            indexed = self.has_index(),
             open = self.documents.len(),
             "opened"
         );
@@ -2736,8 +2802,15 @@ impl Server {
                 PositionEncoding::Utf8 => "utf-8",
                 PositionEncoding::Utf16 => "utf-16",
             },
-            index_loaded: self.index.is_some(),
-            definition_index_loaded: self.early_definitions.is_some(),
+            index_loaded: self.has_index(),
+            index_backend: if self.sqlite.is_some() {
+                "sqlite"
+            } else if self.index.is_some() {
+                "memory"
+            } else {
+                "none"
+            },
+            definition_index_loaded: self.sqlite.is_some(),
             index_loading: self.startup_running
                 || self.refresh_running
                 || self.explicit_load_running,
@@ -2759,7 +2832,12 @@ impl Server {
             },
             output_base: self.config.output_base.as_ref().map(|p| p.to_string()),
             index_targets: self.config.index.targets.clone(),
-            indexed_definitions: self.index.as_ref().map(|i| i.definition_count()).unwrap_or(0),
+            indexed_definitions: self
+                .index
+                .as_ref()
+                .map(|i| i.definition_count())
+                .or_else(|| self.sqlite.as_ref().map(|h| h.index.definition_count()))
+                .unwrap_or(0),
             open_documents: self.documents.len(),
             stale_documents: self.stale_documents.len(),
             vfs_files: self.vfs.len(),
@@ -2802,8 +2880,8 @@ pub struct Status {
     pub build_graph_available: bool,
     pub position_encoding: &'static str,
     pub index_loaded: bool,
-    /// A checked definition cache is available before the full index; newly
-    /// added shards remain unverified until full reconciliation completes.
+    pub index_backend: &'static str,
+    /// Legacy availability flag for the verified SQLite generation.
     pub definition_index_loaded: bool,
     pub index_loading: bool,
     pub startup_state: &'static str,
@@ -2864,7 +2942,7 @@ mod startup_cache_tests {
     }
 
     #[test]
-    fn queued_definition_uses_verified_early_cache_and_refuses_dirty_file() {
+    fn sqlite_serves_queued_definition_refuses_dirty_file_and_recovers_read_failure() {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path();
         let dir = root.join("bazel-bin");
@@ -2890,14 +2968,6 @@ mod startup_cache_tests {
         let mut server = Server::new(connection.sender, PositionEncoding::Utf16, Some(abs));
         server.startup_running = true;
         server.refresh_revision = 7;
-        server.refresh_again = true;
-        let superseded = index_cache::load_definitions(root, &dir, &key).unwrap().unwrap();
-        server.on_early_definition_result(EarlyDefinitionResult {
-            revision: 7,
-            hit: Some(superseded),
-        });
-        assert!(server.early_definitions.is_none());
-        server.refresh_again = false;
         let source_uri = lsp_types::Url::from_file_path(&source).unwrap();
         let params = serde_json::json!({"textDocument":{"uri":source_uri},"position":{"line":0,"character":7}});
         server.on_request(Request::new(
@@ -2906,7 +2976,10 @@ mod startup_cache_tests {
             params.clone(),
         ));
         assert!(client.receiver.try_recv().is_err());
-        server.on_early_definition_result(EarlyDefinitionResult { revision: 7, hit: Some(hit) });
+        server.on_startup_result(StartupResult {
+            revision: 7,
+            outcome: StartupOutcome::Sqlite { hit: Box::new(hit), watcher: Err("fixture".into()) },
+        });
         let Message::Response(answer) = client.receiver.try_recv().unwrap() else { panic!() };
         assert!(answer.error.is_none());
         assert_eq!(answer.result.unwrap()["uri"], source_uri.as_str());
@@ -2930,7 +3003,7 @@ mod startup_cache_tests {
             let generation = std::fs::read_to_string(cache.join("CURRENT")).unwrap();
             let connection = rusqlite::Connection::open(symbol_index::disk::piece_path(
                 &cache.join(generation.trim()).join("pieces"),
-                symbol_index::disk::bucket("Foo.java"),
+                0,
             ))
             .unwrap();
             connection.execute_batch("DROP TABLE files").unwrap();
@@ -2941,15 +3014,10 @@ mod startup_cache_tests {
                 "textDocument/definition".into(),
                 params,
             ));
-            assert!(server.early_definitions.is_none());
-            assert!(client.receiver.try_recv().is_err());
-            assert_eq!(server.pending_startup_requests.len(), 1);
-            server.index = Some(Arc::new(index));
-            server.startup_running = false;
-            server.finish_startup_requests();
+            assert!(server.sqlite.is_none());
             let Message::Response(answer) = client.receiver.try_recv().unwrap() else { panic!() };
-            assert!(answer.error.is_none());
-            assert_eq!(answer.result.unwrap()["uri"], source_uri.as_str());
+            assert!(answer.error.is_some());
+            assert!(server.refresh_running);
         }
     }
 
@@ -3657,12 +3725,21 @@ fn file_reader<'a>(
 struct RequestError {
     code: ErrorCode,
     message: String,
-    retry_when_full: bool,
+    sqlite_failed: bool,
 }
 
+impl From<symbol_index::disk::Error> for RequestError {
+    fn from(err: symbol_index::disk::Error) -> Self {
+        Self {
+            code: ErrorCode::RequestFailed,
+            message: format!("SQLite navigation read failed: {err}"),
+            sqlite_failed: true,
+        }
+    }
+}
 impl RequestError {
     fn new(code: ErrorCode, message: String) -> RequestError {
-        RequestError { code, message, retry_when_full: false }
+        RequestError { code, message, sqlite_failed: false }
     }
 }
 

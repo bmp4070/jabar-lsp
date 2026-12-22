@@ -88,8 +88,11 @@ replacement index construction, cache writes, and retired-index destruction run
 on bounded workers. Completed generations return to the event loop for
 publication. Query handlers run synchronously against the published index. The
 `base-db` crate contains Salsa infrastructure, but the running server does not
-currently depend on it. Its query path uses the VFS, overlay, and eagerly loaded
-global SCIP index directly.
+currently depend on it. For Bazel workspaces, the primary navigation backend is
+[partitioned SQLite](docs/index-cache.md). The server builds and refreshes SQLite in bounded
+groups of SCIP shards. A verified SQLite generation
+serves all nine operations without restoring the full snapshot on restart.
+Use `jabar status` to inspect `indexBackend` and `shardsVerified`.
 
 Two Java-specific design constraints shape the index:
 

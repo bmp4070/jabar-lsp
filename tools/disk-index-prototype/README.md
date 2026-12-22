@@ -2,7 +2,11 @@
 
 This standalone experiment compares disposable SQLite, Fjall, SurrealKV and
 LMDB indexes, and the existing in-memory `SymbolIndex` snapshot on the **same** SCIP
-shards. It is not connected to the LSP server and is not a production cache.
+shards. The [production SQLite backend](../../docs/index-cache.md) lives in
+`symbol-index` and uses a different schema. LMDB remains a benchmark candidate
+with an 8 GiB map and raw keys subject to the engine key length limit.
+Publication requires at least one query, exactly one expected answer per
+query and complete parity before a generation becomes visible.
 
 The Rust exporter loads each selected shard into the existing `SymbolIndex`,
 independently exports the SCIP occurrences and definitions as JSON lines, and

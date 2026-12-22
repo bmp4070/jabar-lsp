@@ -274,35 +274,26 @@ pub fn goto_definition(
     (!locations.is_empty()).then_some(Located { locations, symbol })
 }
 
-/// Definition lookup from the early, validated disk generation.
-pub fn goto_definition_disk(
-    index: &symbol_index::disk::DiskDefinitionIndex,
+/// Materialize the request using the same cursor conversion as the in-memory handlers.
+pub fn disk_view(
+    disk: &symbol_index::disk::DiskDefinitionIndex,
     relative_path: &str,
     position: LinePosition,
-    workspace_root: &paths::AbsPath,
     client_encoding: ClientEncoding,
     read_file: &impl Fn(&str) -> Option<String>,
-) -> Result<Option<Located>, symbol_index::disk::Error> {
-    let cache = SourceCache::new(read_file);
-    let col = if client_encoding == ClientEncoding::Utf16 {
-        Some(position.character)
-    } else {
-        cache.with_index(relative_path, |line_index| {
-            let line_index = line_index?;
-            let offset = line_index.offset(position, client_encoding)?;
-            Some(line_index.position(offset, ClientEncoding::Utf16).character)
-        })
-    };
-    let Some(col) = col else { return Ok(None) };
-    let Some(symbol) = index.symbol_at(relative_path, position.line, col)? else { return Ok(None) };
-    let locations = index
-        .definition_sites(&symbol)?
-        .into_iter()
-        .filter_map(|def| {
-            to_location(&def.path, def.range, def.encoding, workspace_root, client_encoding, &cache)
-        })
-        .collect::<Vec<_>>();
-    Ok((!locations.is_empty()).then_some(Located { locations, symbol }))
+    query: symbol_index::disk::Query,
+) -> Result<SymbolIndex, symbol_index::disk::Error> {
+    let mut view = disk.file_view(relative_path)?;
+    if let Some(symbol) = symbol_under_cursor(
+        &view,
+        relative_path,
+        position,
+        client_encoding,
+        &SourceCache::new(read_file),
+    ) {
+        disk.load_symbol(&mut view, &symbol, query)?;
+    }
+    Ok(view)
 }
 
 /// References to the symbol under a cursor, ranked and capped.

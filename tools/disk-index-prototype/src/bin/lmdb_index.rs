@@ -148,7 +148,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             "{}",
             json!({"open_seconds":opened,"first_query_seconds":first,"total_seconds":start.elapsed().as_secs_f64(),"queries":n,"matched":matched,"mismatches":failures})
         );
-        if matched != n {
+        if n == 0 || matched != n {
             return Err("parity mismatch".into());
         }
     } else {

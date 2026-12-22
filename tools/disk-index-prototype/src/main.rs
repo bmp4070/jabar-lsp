@@ -44,6 +44,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             n += 1;
         }
+        if n == 0 {
+            return Err("empty validation set".into());
+        }
         println!(
             "{}",
             json!({"snapshot_load_seconds":loaded.as_secs_f64(),"queries":n,"total_seconds":start.elapsed().as_secs_f64()})

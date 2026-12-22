@@ -553,6 +553,11 @@ impl SymbolIndex {
 
                 if roles & SymbolRole::Definition as i32 != 0 {
                     let info = meta.get(occ.symbol.as_str());
+                    if let (Some((mask, _)), Some(info)) = (tracking.as_mut(), info) {
+                        for rel in info.relationships.iter().filter(|r| r.is_implementation) {
+                            **mask |= 1u16 << disk::bucket(&rel.symbol);
+                        }
+                    }
                     self.insert(Definition {
                         symbol: occ.symbol.clone(),
                         // `display_name` is what the indexer intends a human to

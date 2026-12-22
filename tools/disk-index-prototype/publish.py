@@ -40,6 +40,12 @@ def data_files(data):
 def publish(engine, binary, rows, queries, expected, target):
     if engine not in ("lmdb", "sqlite", "fjall", "surreal"):
         raise ValueError("engine must be lmdb, sqlite, fjall, or surreal")
+    with Path(queries).open("rb") as f:
+        count = sum(1 for line in f if line.strip())
+    with Path(expected).open("rb") as f:
+        answers = sum(1 for line in f if line.strip())
+    if count == 0 or count != answers:
+        raise ValueError("validation requires nonempty paired queries and expected answers")
     target = Path(target).absolute()
     if target.exists():
         raise FileExistsError(target)
@@ -53,6 +59,9 @@ def publish(engine, binary, rows, queries, expected, target):
                            env=os.environ | {"JABAR_DURABLE_BATCH": "1"})
     t_build = time.monotonic()
     validation = subprocess.run([binary, "run", str(data), queries, expected], check=True, capture_output=True, text=True)
+    report = json.loads(validation.stdout)
+    if any(type(report.get(k)) is not int or report[k] != count for k in ("queries", "matched")) or report.get("mismatches"):
+        raise ValueError("validation did not match every query")
     t_validation = time.monotonic()
     files = [{"path": str(p.relative_to(stage)), "bytes": p.stat().st_size, "sha256": digest(p)} for p in data_files(data)]
     t_digest = time.monotonic()
@@ -62,7 +71,7 @@ def publish(engine, binary, rows, queries, expected, target):
     manifest = {"version": 1, "engine": engine, "inputs_sha256": inputs,
                 "data_root": str(data.relative_to(stage)), "files": files,
                 "data_bytes": sum(entry["bytes"] for entry in files), "build": json.loads(build.stdout),
-                "validation": json.loads(validation.stdout)}
+                "validation": report}
     if len(files) == 1:
         manifest["data_file"] = files[0]["path"]
     manifest_path = stage / "manifest.json"

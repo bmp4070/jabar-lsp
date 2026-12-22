@@ -58,6 +58,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         if expected.next().is_some() {
             return Err("extra expected rows".into());
         }
+        if count == 0 {
+            return Err("empty validation set".into());
+        }
         println!(
             "{}",
             json!({"open_seconds":opened.as_secs_f64(),"first_query_seconds":first,"queries":count,"matched":count,"total_seconds":start.elapsed().as_secs_f64()})
@@ -102,6 +105,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
         }
         count += 1;
+    }
+    if count == 0 {
+        return Err("empty validation set".into());
     }
     let mut database_bytes = 0;
     for part in 0..PIECES {

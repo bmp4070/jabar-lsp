@@ -1611,6 +1611,7 @@ dependencies = [
 name = "symbol-index"
 version = "0.1.0"
 dependencies = [
+ "lz4_flex 0.13.2",
  "paths",
  "protobuf",
  "rmp-serde",
