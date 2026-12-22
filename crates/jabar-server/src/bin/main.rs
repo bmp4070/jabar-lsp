@@ -1,11 +1,23 @@
 //! Entry point for the `jabar` language server.
 
+#[cfg(unix)]
+mod cli;
+
 use lsp_server::Connection;
 
 fn main() -> anyhow::Result<()> {
     if std::env::args_os().nth(1).is_some_and(|arg| arg == "--version" || arg == "-V") {
         println!("jabar {}", env!("CARGO_PKG_VERSION"));
         return Ok(());
+    }
+
+    #[cfg(unix)]
+    if std::env::args_os().nth(1).is_some_and(|arg| arg == "--shared") {
+        return cli::shared::run();
+    }
+    #[cfg(unix)]
+    if std::env::args_os().nth(1).is_some_and(|arg| arg != "--stdio") {
+        return cli::run();
     }
 
     jabar_server::init_tracing();

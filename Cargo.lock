@@ -544,6 +544,7 @@ dependencies = [
  "anyhow",
  "build-model",
  "crossbeam-channel",
+ "libc",
  "lsp-server",
  "lsp-types",
  "overlay",

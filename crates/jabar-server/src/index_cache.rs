@@ -383,9 +383,7 @@ pub fn invalidate(root: &Path) {
     let _ = fs::remove_file(cache_dir(root).join("CURRENT"));
 }
 
-/// Returns a validated snapshot, or a miss. Corruption never prevents a shard
-/// fallback, and no recursive filesystem walk occurs on this path.
-pub fn load(root: &Path, key: &CacheKey) -> io::Result<Option<CacheHit>> {
+fn current_cache(root: &Path) -> io::Result<Option<PathBuf>> {
     let cache = cache_dir(root);
     let generation = match fs::read_to_string(cache.join("CURRENT")) {
         Ok(generation) => generation,
@@ -399,6 +397,39 @@ pub fn load(root: &Path, key: &CacheKey) -> io::Result<Option<CacheHit>> {
         return Ok(None);
     }
     let dir = cache.join(generation);
+    Ok(Some(dir))
+}
+
+/// Reuse the default output tree's cache identity for read-only navigation.
+/// Never enable builds, resolve a custom output base, or run cached binaries.
+/// The regular loader still validates the full key and snapshot.
+pub fn cached_navigation_options(root: &Path) -> Option<serde_json::Value> {
+    #[derive(Deserialize)]
+    struct Header {
+        key: CacheKey,
+        version: u32,
+    }
+    let dir = current_cache(root).ok()??;
+    let header: Header =
+        serde_json::from_reader(BufReader::new(File::open(dir.join("manifest.json")).ok()?))
+            .ok()?;
+    let key = header.key;
+    if header.version != VERSION
+        || key.output_base.is_some()
+        || key.workspace != root
+        || key.output_tree != fs::canonicalize(root.join("bazel-bin")).ok()?
+    {
+        return None;
+    }
+    Some(
+        serde_json::json!({"bazel":key.bazel,"index":{"auto":false,"targets":key.targets,"scipJava":key.scip_java}}),
+    )
+}
+
+/// Returns a validated snapshot, or a miss. Corruption never prevents a shard
+/// fallback, and no recursive filesystem walk occurs on this path.
+pub fn load(root: &Path, key: &CacheKey) -> io::Result<Option<CacheHit>> {
+    let Some(dir) = current_cache(root)? else { return Ok(None) };
     let manifest: Manifest = serde_json::from_reader(File::open(dir.join("manifest.json"))?)?;
     if manifest.version != VERSION || manifest.key != *key {
         return Ok(None);
@@ -1022,6 +1053,23 @@ mod tests {
             enclosing: None,
         });
         (temp, dir, key, index)
+    }
+
+    #[test]
+    fn navigation_reuses_only_the_matching_default_tree_without_enabling_builds() {
+        let (temp, dir, mut key, index) = fixture();
+        let root = temp.path().canonicalize().unwrap();
+        key.bazel = Some("custom-bazel".into());
+        key.scip_java = Some("/tools/scip-java".into());
+        key.targets = vec!["//java/...".into()];
+        store(&root, &dir, &key, &[], &index, || true).unwrap();
+        let opts = cached_navigation_options(&root).unwrap();
+        let config = Config::from_initialization_options(Some(&opts));
+        assert!(!config.index.auto);
+        assert_eq!(CacheKey::new(&root, &dir, &config).unwrap(), key);
+        key.output_base = Some("/custom".into());
+        store(&root, &dir, &key, &[], &index, || true).unwrap();
+        assert!(cached_navigation_options(&root).is_none());
     }
 
     #[test]

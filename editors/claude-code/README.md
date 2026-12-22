@@ -5,23 +5,17 @@ marketplace containing one.
 
 ## Setup
 
-jabar must be findable. Install a checksum-verified release from the repository
-root:
+Build a version that supports `--shared` and put it on PATH before
+starting Claude Code. Run these commands from the Jabar checkout.
 
 ```sh
-./scripts/install.sh 0.1.0
-export PATH="$HOME/.local/bin:$PATH"
+cargo build --release --locked -p jabar-server
+export PATH="$PWD/target/release:$PATH"
 ```
 
-Or build it from source and put it on PATH:
-
-```sh
-cargo build --release
-mkdir -p "$HOME/.local/bin"
-ln -sf "$PWD/target/release/jabar" "$HOME/.local/bin/jabar"
-```
-
-…or edit `command` in `.claude-plugin/marketplace.json` to the absolute path.
+The plugin runs `jabar --shared` to reuse the workspace daemon started by
+a shell client or another Claude session. The first navigation request
+starts it if needed. Each client keeps its own unsaved edits.
 
 Then, in Claude Code:
 
@@ -61,20 +55,11 @@ Jabar holds navigation requests received during initial loading and answers
 them when the index is ready. The first request still waits for loading and can
 time out if the client has a shorter timeout.
 
-## If nothing works
+## Troubleshooting
 
-The most likely cause is no index, which is indistinguishable from a broken
-server unless you look. jabar logs to stderr at startup:
-
-```
-found an index at startup dir=… shards=97 definitions=50646
-```
-
-or
-
-```
-no index found; run the SCIP aspect, then reopen or call `jabar/loadIndex`
-```
-
-The second means the aspect has not run for that workspace. Build one per
-`crates/build-model/aspects/README.md`.
+Run `jabar status` in the same workspace after a navigation request.
+Check `daemonPid`, `startupState`, `indexLoaded` and `startupError`.
+For missing shards see the [aspect instructions](../../crates/build-model/aspects/README.md).
+For timeouts, the runtime directory and initialization options see
+[the CLI guide](../../docs/codex.md). Stop an older daemon with `jabar stop`
+after upgrading the binary.

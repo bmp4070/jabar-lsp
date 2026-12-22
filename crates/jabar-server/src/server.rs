@@ -7,6 +7,7 @@
 //! request gets exactly one response, unknown methods are refused rather than
 //! ignored, and a handler that panics does not take the session down.
 
+use std::hash::{BuildHasher as _, RandomState};
 use std::panic::AssertUnwindSafe;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -21,7 +22,7 @@ use lsp_types::notification::Notification as _;
 use lsp_types::request::Request as _;
 use paths::{AbsPath, AbsPathBuf};
 use rustc_hash::FxHashSet;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use telemetry::Telemetry;
 use vfs::{Vfs, VfsPath};
 
@@ -29,6 +30,7 @@ use crate::capabilities::{negotiate_encoding, server_capabilities, workspace_roo
 use crate::config::Config;
 use crate::documents::Documents;
 use crate::handlers;
+pub use crate::index_cache::cached_navigation_options;
 use crate::index_cache::{self, CacheKey};
 use crate::line_index::PositionEncoding;
 use crate::uri;
@@ -77,6 +79,28 @@ fn is_index_query(method: &str) -> bool {
 
 /// Performs the `initialize` handshake and runs until the client disconnects.
 pub fn run_server(connection: Connection) -> anyhow::Result<()> {
+    run_connection(connection, false)
+}
+
+/// Internal connection of the workspace daemon. A pending initial build must
+/// never block the mailbox that also carries status and stop.
+pub fn run_daemon(connection: Connection) -> anyhow::Result<()> {
+    run_connection(connection, true)
+}
+
+pub const DAEMON_WAIT: &str = "jabar: waiting for initial index";
+
+/// The shared stdio bridge owns its buffers. Each lookup is independent so
+/// clients cannot see one another's edits, even after a daemon restart.
+#[derive(Serialize, Deserialize)]
+pub struct SharedQuery {
+    pub request: Request,
+    pub open: Vec<lsp_types::TextDocumentItem>,
+    pub stale: Vec<lsp_types::Url>,
+    pub utf8: bool,
+}
+
+fn run_connection(connection: Connection, daemon: bool) -> anyhow::Result<()> {
     let (id, params) = connection.initialize_start().context("initialize handshake failed")?;
     let init_timer = crate::bench::start();
     let params: lsp_types::InitializeParams =
@@ -120,7 +144,7 @@ pub fn run_server(connection: Connection) -> anyhow::Result<()> {
     server.supports_progress = supports_progress;
     server.apply_config(config);
     server.schedule_startup();
-    server.run(&connection)
+    server.run(&connection, daemon)
 }
 
 /// Runs the SCIP aspect, so a workspace with no index gets one.
@@ -592,6 +616,8 @@ pub struct Server {
     /// see `handlers`. Loading is explicit for now: the aspect that produces
     /// shards has to run first, and jabar does not yet run it.
     index: Option<Arc<SymbolIndex>>,
+    /// Fresh per publication, so cursors expire across reloads and sessions.
+    reference_cursor_keys: RandomState,
     /// Manifest for the complete generation backing `index`, independent of
     /// whether that generation is eligible for the persistent cache.
     index_shards: Option<Vec<ShardMetadata>>,
@@ -870,6 +896,7 @@ impl Server {
             documents: Documents::default(),
             stale_documents: FxHashSet::default(),
             index: None,
+            reference_cursor_keys: RandomState::new(),
             index_shards: None,
             provenance: None,
             provenance_stale: false,
@@ -922,7 +949,7 @@ impl Server {
     /// the server keeps running and refuses further *requests* with
     /// `InvalidRequest` until `exit` arrives. A client that has a request in
     /// flight when the user quits should get an error, not a dead socket.
-    fn run(mut self, connection: &Connection) -> anyhow::Result<()> {
+    fn run(mut self, connection: &Connection, daemon: bool) -> anyhow::Result<()> {
         let refresh_tick = crossbeam_channel::tick(Duration::from_secs(300));
         // The heartbeat measures event-loop scheduling lateness for the
         // benchmark protocol. Armed only under `JABAR_BENCH_LOG`, so a
@@ -1020,7 +1047,11 @@ impl Server {
                         self.send(Response::new_ok(request.id, ()).into());
                         continue;
                     }
-                    self.on_request(request);
+                    if daemon {
+                        self.daemon_request(request);
+                    } else {
+                        self.on_request(request);
+                    }
                 }
                 Message::Notification(notification) => {
                     if notification.method == lsp_types::notification::Exit::METHOD {
@@ -1349,22 +1380,75 @@ impl Server {
         }
     }
 
-    fn on_request(&mut self, request: Request) {
+    fn daemon_request(&mut self, outer: Request) {
+        let id = outer.id.clone();
+        let outcome = std::panic::catch_unwind(AssertUnwindSafe(|| {
+            let request = if outer.method == "jabar/shared" {
+                let query: SharedQuery = serde_json::from_value(outer.params)
+                    .map_err(|err| RequestError::new(ErrorCode::InvalidParams, err.to_string()))?;
+                self.encoding =
+                    if query.utf8 { PositionEncoding::Utf8 } else { PositionEncoding::Utf16 };
+                for doc in query.open {
+                    if let Some(path) = self.resolve(&doc.uri) {
+                        self.documents.open(path, doc.version, doc.text);
+                    }
+                }
+                for uri in query.stale {
+                    if let Some(path) = self.resolve(&uri) {
+                        self.stale_documents.insert(path);
+                    }
+                }
+                query.request
+            } else {
+                outer
+            };
+            self.validate_early_index(&request);
+            if self.waits_for_startup(&request) {
+                return Err(RequestError::new(ErrorCode::RequestFailed, DAEMON_WAIT.to_owned()));
+            }
+            self.dispatch(request)
+        }));
+        self.documents = Documents::default();
+        self.stale_documents.clear();
+        self.encoding = PositionEncoding::Utf16;
+        let response = match outcome {
+            Ok(Ok(value)) => Response::new_ok(id, value),
+            Ok(Err(err)) if err.retry_when_full && self.startup_running => {
+                self.early_definitions = None;
+                Response::new_err(id, ErrorCode::RequestFailed as i32, DAEMON_WAIT.to_owned())
+            }
+            Ok(Err(err)) => Response::new_err(id, err.code as i32, err.message),
+            Err(_) => Response::new_err(
+                id,
+                ErrorCode::InternalError as i32,
+                "navigation handler panicked".into(),
+            ),
+        };
+        self.send(response.into());
+    }
+
+    fn validate_early_index(&mut self, request: &Request) {
         if request.method == lsp_types::request::GotoDefinition::METHOD
             && let (Some(hit), Some(root)) = (&self.early_definitions, &self.workspace_root)
             && !hit.key.still_current(Path::new(root.as_str()), &hit.dir)
         {
             self.early_definitions = None;
         }
-        // Keep the event loop responsive while an initial index is loading.
-        // Bound the queue so a noisy client cannot consume unbounded memory.
-        if !self.shutdown_requested
+    }
+
+    fn waits_for_startup(&self, request: &Request) -> bool {
+        !self.shutdown_requested
             && self.startup_running
             && self.index.is_none()
             && is_index_query(&request.method)
             && !(request.method == lsp_types::request::GotoDefinition::METHOD
                 && self.early_definitions.is_some())
-        {
+    }
+
+    fn on_request(&mut self, request: Request) {
+        self.validate_early_index(&request);
+        // Bound the queue so a noisy client cannot consume unbounded memory.
+        if self.waits_for_startup(&request) {
             if self.pending_startup_requests.len() < 128 {
                 self.pending_startup_requests.push(request);
             } else {
@@ -1474,10 +1558,8 @@ impl Server {
                 self.workspace_symbol(request.params)
             }
             lsp_types::request::GotoDefinition::METHOD => self.goto_definition(request.params),
-            lsp_types::request::References::METHOD => {
-                self.find_references(request.params).map(|r| r.locations)
-            }
-            REFERENCES_REQUEST => self.find_references(request.params).map(|r| r.full),
+            lsp_types::request::References::METHOD => self.find_references(request.params, false),
+            REFERENCES_REQUEST => self.find_references(request.params, true),
             lsp_types::request::HoverRequest::METHOD => self.hover(request.params),
             lsp_types::request::GotoImplementation::METHOD => {
                 self.goto_implementation(request.params)
@@ -1591,6 +1673,7 @@ impl Server {
     }
 
     fn replace_index(&mut self, index: Arc<SymbolIndex>) {
+        self.reference_cursor_keys = RandomState::new();
         if let Some(retired) = self.index.replace(index) {
             self.retire_index(retired);
         }
@@ -2061,7 +2144,21 @@ impl Server {
     fn find_references(
         &mut self,
         params: serde_json::Value,
-    ) -> Result<ReferenceReply, RequestError> {
+        extended: bool,
+    ) -> Result<serde_json::Value, RequestError> {
+        let options = if extended {
+            ReferenceOptions::deserialize(&params)
+                .map_err(|err| RequestError::new(ErrorCode::InvalidParams, err.to_string()))?
+        } else {
+            ReferenceOptions::default()
+        };
+        let limit = options.limit.unwrap_or(handlers::REFERENCE_LIMIT);
+        if !(1..=handlers::REFERENCE_LIMIT).contains(&limit) {
+            return Err(RequestError::new(
+                ErrorCode::InvalidParams,
+                format!("limit must be between 1 and {}", handlers::REFERENCE_LIMIT),
+            ));
+        }
         let params: lsp_types::ReferenceParams = serde_json::from_value(params)
             .map_err(|err| RequestError::new(ErrorCode::InvalidParams, err.to_string()))?;
         let doc = params.text_document_position;
@@ -2079,33 +2176,63 @@ impl Server {
             crate::line_index::LinePosition::new(doc.position.line, doc.position.character);
         let read = file_reader(&self.documents, root);
 
-        let reply = match handlers::find_references(
+        let results = handlers::reference_page(
             index,
             &relative,
             position,
-            include_declaration,
+            handlers::ReferencePage {
+                include_declaration,
+                limit,
+                after: options.cursor.as_ref().map(|cursor| cursor.ordinal),
+            },
             root,
             self.encoding,
             &read,
-        ) {
+        );
+        // Bind the ordinal to the exact query and resolved symbol. Use a
+        // string for the fingerprint so JSON clients never round a u64.
+        let cursor_for = |symbol: &str, ordinal| {
+            let tag = self.reference_cursor_keys.hash_one((
+                &relative,
+                doc.position.line,
+                doc.position.character,
+                include_declaration,
+                symbol,
+                ordinal,
+            ));
+            ReferenceCursor { ordinal, tag: format!("{tag:016x}") }
+        };
+        if let Some(cursor) = options.cursor
+            && results.as_ref().is_none_or(|r| cursor_for(&r.symbol, cursor.ordinal) != cursor)
+        {
+            guard.mark_failed(telemetry::Failure::BadRequest);
+            return Err(RequestError::new(
+                ErrorCode::ContentModified,
+                "reference cursor expired or query changed, restart without cursor".to_owned(),
+            ));
+        }
+        let (symbol, locations, total, next) = match results {
             Some(results) => {
-                if results.outcome().is_truncated() {
-                    tracing::info!(
-                        symbol = %results.symbol,
-                        returned = results.locations.len(),
-                        total = results.total,
-                        "truncated references"
-                    );
-                }
                 guard.finish(results.outcome());
-                ReferenceReply::new(&results.symbol, results.locations, results.total)?
+                (results.symbol, results.locations, results.total, results.next)
             }
             None => {
                 guard.finish(telemetry::Outcome::Empty { reason: telemetry::EmptyReason::NoMatch });
-                ReferenceReply::new("", Vec::new(), 0)?
+                (String::new(), Vec::new(), 0, None)
             }
         };
-        Ok(reply)
+        if !extended {
+            return Ok(serde_json::to_value(locations)?);
+        }
+        let next_cursor = next.map(|ordinal| cursor_for(&symbol, ordinal));
+        Ok(serde_json::json!({
+            "symbol": symbol,
+            "returned": locations.len(),
+            "total": total,
+            "truncated": locations.len() < total,
+            "nextCursor": next_cursor,
+            "locations": locations,
+        }))
     }
 
     fn hover(&mut self, params: serde_json::Value) -> Result<serde_json::Value, RequestError> {
@@ -3367,13 +3494,15 @@ mod startup_cache_tests {
         assert_stale(server.goto_definition(position()).unwrap_err());
         assert_stale(
             server
-                .find_references(serde_json::json!({
-                    "textDocument": { "uri": uri },
-                    "position": { "line": 0, "character": 0 },
-                    "context": { "includeDeclaration": true }
-                }))
-                .err()
-                .expect("stale reference query must fail"),
+                .find_references(
+                    serde_json::json!({
+                        "textDocument": { "uri": uri },
+                        "position": { "line": 0, "character": 0 },
+                        "context": { "includeDeclaration": true }
+                    }),
+                    true,
+                )
+                .expect_err("stale reference query must fail"),
         );
         assert_stale(server.hover(position()).unwrap_err());
         assert_stale(server.goto_implementation(position()).unwrap_err());
@@ -3477,30 +3606,16 @@ mod startup_cache_tests {
     }
 }
 
-/// Both shapes of a references answer: the LSP-conformant array, and the
-/// fuller reply that names what was withheld.
-struct ReferenceReply {
-    locations: serde_json::Value,
-    full: serde_json::Value,
+#[derive(Default, Deserialize)]
+struct ReferenceOptions {
+    limit: Option<usize>,
+    cursor: Option<ReferenceCursor>,
 }
 
-impl ReferenceReply {
-    fn new(
-        symbol: &str,
-        locations: Vec<lsp_types::Location>,
-        total: usize,
-    ) -> Result<ReferenceReply, RequestError> {
-        let returned = locations.len();
-        let locations = serde_json::to_value(locations)?;
-        let full = serde_json::json!({
-            "symbol": symbol,
-            "returned": returned,
-            "total": total,
-            "truncated": returned < total,
-            "locations": locations,
-        });
-        Ok(ReferenceReply { locations, full })
-    }
+#[derive(Deserialize, Serialize, PartialEq)]
+struct ReferenceCursor {
+    ordinal: usize,
+    tag: String,
 }
 
 /// Which way a call hierarchy is being walked.
