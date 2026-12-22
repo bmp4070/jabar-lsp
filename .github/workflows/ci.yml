@@ -32,6 +32,29 @@ jobs:
       - name: Test installer
         run: scripts/test-install.sh
 
+  disk-index:
+    name: Disk index prototype
+    runs-on: ubuntu-24.04
+    defaults:
+      run:
+        working-directory: tools/disk-index-prototype
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de
+        with:
+          toolchain: 1.97.1
+          components: rustfmt, clippy
+      - run: cargo fmt -- --check
+      - run: cargo clippy --locked --all-targets -- -D warnings
+      - run: cargo build --locked
+      - name: Validate publication and backend parity
+        run: |
+          export JABAR_LMDB_PROTO="$PWD/target/debug/lmdb_index"
+          export JABAR_SQLITE_PROTO="$PWD/target/debug/sqlite_index"
+          export JABAR_FJALL_PROTO="$PWD/target/debug/fjall_index"
+          export JABAR_SURREAL_PROTO="$PWD/target/debug/surreal_index"
+          python3 -m unittest discover -v
+
   vscode:
     name: VS Code extension
     runs-on: ubuntu-24.04

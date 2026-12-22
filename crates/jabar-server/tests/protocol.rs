@@ -208,21 +208,55 @@ fn definition_cache_is_published_and_corruption_falls_back_to_shards() {
     let mut document = scip::types::Document::new();
     document.language = "java".to_owned();
     document.relative_path = "Foo.java".to_owned();
+    let mut info = scip::types::SymbolInformation::new();
+    info.symbol = occurrence.symbol.clone();
+    info.documentation.push("Foo documentation".into());
+    document.symbols.push(info);
+    let mut usage = occurrence.clone();
+    usage.range = vec![1, 0, 3];
+    usage.symbol_roles = 0;
+    document.occurrences.push(usage);
     document.occurrences.push(occurrence);
     let mut shard = scip::types::Index::new();
     shard.documents.push(document);
     std::fs::write(dir.join("foo.scip"), shard.write_to_bytes().unwrap()).unwrap();
-    std::fs::write(root.join("Foo.java"), "class Foo {}\n").unwrap();
+    std::fs::write(root.join("Foo.java"), "class Foo {}\nFoo x;\n").unwrap();
     let uri = lsp_types::Url::from_directory_path(root).unwrap().to_string();
     let doc = lsp_types::Url::from_file_path(root.join("Foo.java")).unwrap().to_string();
-    let harness = Harness::start(Some(&uri), default_client());
+    let mut harness = Harness::start(Some(&uri), default_client());
     let pointer = root.join(".jabar/index/definitions/CURRENT");
     let deadline = Instant::now() + Duration::from_secs(10);
-    while !pointer.exists() {
+    while !pointer.exists() || harness.status()["indexBackend"] != "sqlite" {
         assert!(Instant::now() < deadline, "definition cache was not published");
         thread::sleep(Duration::from_millis(20));
     }
     harness.shutdown();
+    // Restart without a snapshot. The first indexed request must be served
+    // by the SQLite generation, even before background reconciliation.
+    let snapshot = root.join(".jabar/index/cache/CURRENT");
+    if snapshot.is_file() {
+        std::fs::rename(&snapshot, snapshot.with_extension("saved")).unwrap();
+    }
+    let mut warm = Harness::start(Some(&uri), utf8_client());
+    let id = warm.send_request("workspace/symbol", json!({"query":"foo"}));
+    assert_eq!(warm.expect_ok(id).as_array().unwrap().len(), 1);
+    let status = warm.status();
+    assert_eq!(status["indexBackend"], "sqlite");
+    assert_eq!(status["indexedDefinitions"], 1);
+    assert_eq!(status["indexLoaded"], true);
+    let pos = json!({"textDocument":{"uri":doc},"position":{"line":1,"character":1},"context":{"includeDeclaration":true}});
+    let id = warm.send_request("jabar/references", pos.clone());
+    assert_eq!(warm.expect_ok(id)["total"], 2);
+    let id = warm.send_request("textDocument/definition", pos.clone());
+    assert_eq!(warm.expect_ok(id)["uri"], doc);
+    let id = warm.send_request("textDocument/hover", pos.clone());
+    assert!(!warm.expect_ok(id).is_null());
+    let id = warm.send_request("textDocument/documentSymbol", pos);
+    assert_eq!(warm.expect_ok(id).as_array().unwrap().len(), 1);
+    open(&warm, &doc, "class Renamed {}");
+    let id = warm.send_request("workspace/symbol", json!({"query":"foo"}));
+    assert!(warm.expect_ok(id).as_array().unwrap().is_empty());
+    warm.shutdown();
     let generation = std::fs::read_to_string(&pointer).unwrap();
     let data = pointer.parent().unwrap().join(generation.trim());
     let file = symbol_index::disk::piece_path(&data.join("pieces"), 0);

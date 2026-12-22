@@ -3,8 +3,8 @@
 ## Current path and observed cost
 
 After answering LSP `initialize`, one startup worker resolves the output tree
-and first attempts to load the keyed built-index snapshot. On a miss or rejected
-snapshot, the validated-shard fallback stats the tree, reads every `.scip`
+and checks the SQLite navigation generation. A miss falls back to the keyed
+built-index snapshot. If neither cache is usable, the validated-shard fallback stats the tree, reads every `.scip`
 shard, decodes protobuf, and builds lookup maps. The first counted
 representative run used a tree of a couple million files with 6,876 shards and
 3.13M definitions. On the measured host, version 2 took about 100 seconds on the
@@ -37,23 +37,94 @@ ignored by the target workspace. Each complete generation contains:
 The cache root also contains `CURRENT`, an atomically replaced pointer to the
 published generation.
 
-A separate cache at `.jabar/index/definitions/` stores a SQLite definition
-index. After a full index is loaded and its shards verified, Jabar builds this
-cache in the background. It partitions file occurrences and definition sites
-into 16 immutable SQLite pieces using stable file and symbol keys. On a later
-startup it verifies each piece's SHA-256,
-workspace/configuration identity, HEAD, and metadata for previously recorded
-shards in a separate worker. It does not detect newly added shards until the
-background full-tree reconciliation. Once checked, it can answer
-`textDocument/definition` while the full index still loads. `jabar/status.definitionIndexLoaded` reports that narrow
-availability; `indexLoaded` continues to mean the full index is available.
-The initial build consumes additional disk space and CPU. Cache validation reads the entire SQLite file and stats recorded shard files;
-it does not establish that the shards match uncommitted or otherwise unbuilt
-source changes.
-The early result has the same unverified-shard limitation as a full snapshot
-cache hit; `shardsVerified` stays false until the full reconciliation finishes.
-Missing, known-stale, unreadable, or corrupt definition caches fall back to the
-normal full-index startup. Other indexed operations continue to wait for it.
+## Primary navigation backend
+
+Bazel navigation uses immutable SQLite segments under
+`.jabar/index/definitions/`. Manifest version 8 and SQLite schema version 5
+replace the earlier layouts. The recovery snapshot remains at version 4.
+
+Each segment covers a consecutive range in the sorted SCIP shard list.
+The builder aims for 256 MiB of input per segment and never splits a shard.
+It loads one range at a time, interns reference paths within the range,
+and uses LZ4 for payloads of at least 256 bytes when compression saves space.
+A very large individual shard can still set peak build memory.
+
+A warm start validates the manifest checksum, workspace, output tree,
+configuration, HEAD and recorded shard sizes and modification times.
+At publication each SQLite file receives a SHA-256 digest. On Unix Jabar
+reuses that digest when the device, inode, length, mtime and ctime match.
+It hashes changed files and uses full hashing on platforms without these
+identity checks. This fast path assumes a trusted local filesystem. Silent
+corruption that preserves all metadata can go undetected. A background
+scan checks for newly added shards before `shardsVerified` becomes true.
+Only a build can establish whether sources and shards agree.
+
+During refresh Jabar compares the ordered shard metadata for each range,
+hard-links unchanged segments and rebuilds changed ranges. A failed hard
+link falls back to a verified copy. Publication checks the complete shard
+list again and replaces `CURRENT` atomically. Existing readers retain their
+connections. Refresh still scans the shard tree and checks declaration paths
+for overlap across segments. Duplicate sites are excluded from search totals.
+Equal-range cursor ties use the earliest symbol occurrence across all runs.
+
+The server can use a full snapshot during migration. Explicit index loads
+and hand-dropped shard directories continue to use memory.
+
+`jabar/status` reports `indexBackend` (`sqlite`, `memory`, or `none`).
+`indexLoaded` covers both backends. The legacy `definitionIndexLoaded`
+flag indicates that SQLite is active.
+
+Per-file occurrences and per-segment references use local dictionaries.
+Separate rows store declaration metadata, file outlines and implementors.
+Workspace search lazily loads folded names and declaration IDs. It counts all
+matches and merges ranked candidates from each segment. The existing
+handlers merge live edits, convert positions and rank results. Broad searches
+still scan all names. Each reference page decodes the symbol's full posting
+list, so high fan-out symbols need separate latency and memory measurements.
+
+### Reproduce the offline comparison
+
+Use the same trusted snapshot, manifest and shard root throughout the
+comparison. Output directories must be new. The example reads the snapshot
+header but does not validate its original checksum. Use a separate copy of
+the shard tree when testing a change.
+
+```sh
+cargo build --release --locked -p symbol-index --example navigation_bench
+bench=target/release/examples/navigation_bench
+"$bench" --segments BASE MANIFEST SHARD_ROOT
+"$bench" --compare SNAPSHOT BASE RetryPolicy checkNotNull
+"$bench" --read BASE RetryPolicy checkNotNull
+"$bench" --refresh UPDATED MANIFEST CHANGED_SHARD_ROOT BASE
+```
+
+On one macOS arm64 run with 10,377 shards, 11,530,746 definitions and
+153,463,745 references, the 66 segments occupied 17,570,316,288 bytes.
+The prior layout occupied 40,533,573,632 bytes. Building directly from
+shards took 194.6 seconds. Replacing one shard with an identical copy
+with a new timestamp reused 65 segments and wrote 259,145,728 bytes
+in 5.23 seconds including scanning an isolated tree containing just the
+shards. Three sampled searches against the updated index matched the
+snapshot totals and top results, including checks of 114 sites, 16,411
+references and 25,773 implementations. These are individual measurements.
+A full Bazel output tree may take considerably longer to traverse.
+
+### CLI smoke test
+
+An isolated workspace mirrored all 10,377 SCIP files through symlinks.
+Adding a synthetic class and replacing it twice produced the new symbol
+and removed each prior name. Each refresh reused 65 of 66 segments and
+wrote 58,867,712 bytes. Reconciliation took 3.78–4.02 seconds including
+the first query and status polling.
+
+With the additional shard present, three fresh release CLI daemons per
+operation answered the first definition in 0.28–0.69 seconds and the first
+workspace search in 0.71–0.76 seconds. Each invocation included daemon
+startup against a warm filesystem cache. The first response can precede
+the background scan for new shards. This sample does not establish p95
+latency or cold-filesystem performance.
+
+### Historical definition-only measurements
 
 With the original definition-cache layout, one macOS arm64 Core smoke test
 with 10,377 shards found that the first definition
@@ -64,7 +135,7 @@ files, but the full shard-tree reconciliation had not completed. This is a
 single run, not a startup guarantee; full-file hashing and I/O contention still
 make the fast path substantial on this corpus.
 
-The compact cache format stores one packed occurrence list per file, integer
+The earlier compact cache format stored one packed occurrence list per file, integer
 symbol IDs, and only the path, range, and encoding needed for definition
 locations. Older definition-cache formats are rejected and rebuilt; the full
 index snapshot format is unchanged. In a 502-shard Core sample, the compact
@@ -84,48 +155,6 @@ still loading. The original-format runs measured 15,895,379,968 bytes,
 328.9 seconds to publication, and 29.1 seconds to the sampled answer. These
 are individual runs; they include full-file checksum verification, and are not
 latency guarantees.
-
-When shards change, Jabar uses recorded shard footprints to identify pieces
-that could have changed. It skips fingerprinting other pieces when both shard
-sets have complete, intact provenance and the symbol intern order is unchanged.
-Missing or corrupt provenance, incomplete shard loading, or a change in symbol
-order causes a conservative full fingerprint pass. Symbol order matters because
-it can change which occurrence wins when ranges overlap, even in a file from an
-unchanged shard. The footprint is computed during a direct shard load; a full
-index snapshot does not contain it. Existing definition manifests without
-footprints remain usable and fall back to full fingerprinting on refresh.
-
-Jabar verifies the previous piece checksum before reusing that piece,
-hard-links unchanged pieces into a new staged
-generation when the filesystem permits, and copies them if hard-linking is
-unavailable. Changed pieces are rebuilt. A complete manifest is published
-atomically only after the shard set and workspace are revalidated. Readers open
-all pieces for one generation and retain their connections while it is in use.
-Older monolithic definition caches are rejected and rebuilt.
-
-This reduces the amount of definition-cache data rewritten and can skip
-serializing and fingerprinting unaffected pieces. It still traverses the merged
-index and reads reused pieces to validate them. The full in-memory index and its snapshot still rebuild
-on shard changes. Newly added shards still require the full reconciliation
-scan. The path and symbol dictionaries are now partition-local; the resulting
-cache may be larger than the previous monolithic compact format.
-
-An experimental 64-piece layout reduced the amount rebuilt for a synthetic
-change but did not improve update time in the measured runs. Jabar retains 16
-pieces while larger piece counts and representative changes are evaluated.
-
-To reproduce a backend comparison with a saved `SymbolIndex` snapshot and
-JSON-lines query corpus:
-
-```sh
-cargo run --release --locked -p symbol-index --example incremental_cache_bench -- \
-  SNAPSHOT NEW_OUTPUT_DIRECTORY QUERIES_JSONL
-```
-
-Use `--cache-header` after the query path for a Jabar `index.bin` snapshot. The
-example skips that file's header but does not validate its original manifest or
-checksum, so validate the snapshot separately before relying on the result.
-The output directory must not already exist.
 
 Write a generation in a temporary directory, flush it, then publish `CURRENT`
 last. On a crash, the previous complete generation stays usable. Reject corrupt
@@ -151,12 +180,11 @@ current.
 ## Load and refresh path
 
 1. Reply to `initialize`, then use one startup worker to resolve Bazel output,
-   inspect `CURRENT`, validate metadata, and load `index.bin`. A cache miss uses
+   validate SQLite, then try `index.bin` on a miss. A double miss uses
    shard discovery on that worker. `jabar/status` exposes `indexLoading`,
    `startupState`, and `startupError`. Index-dependent requests arriving during
    startup wait for an available generation, subject to the bounded queue and
-   client timeout. Definition requests can use the checked SQLite cache first;
-   if no usable index is found, requests fail rather than return empty results.
+   client timeout. If no usable index is found, requests fail explicitly.
 2. Cached sessions now avoid the recursive `bazel-bin` watch and use bounded
    periodic reconciliation. Add a watch on a small build-published manifest or
    generation pointer, or an explicit refresh trigger, to reduce detection
@@ -218,7 +246,7 @@ worker. Version 2 has initial representative-monolith measurements; the required
 repetitions, refresh workloads, normalized query-response comparison,
 source-build freshness, indexing coverage, and CI distribution work remain open.
 
-The current cache version is 4. It invalidates snapshots produced before the
+The current in-memory snapshot version is 4. It invalidates snapshots produced before the
 loader supported SCIP's typed occurrence and enclosing ranges, which scip-java
 0.13.1 emits. Older loaders could silently omit those occurrences. The loader
 now prefers typed ranges and falls back to legacy packed ranges; a rejected

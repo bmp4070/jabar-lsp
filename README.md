@@ -88,8 +88,11 @@ replacement index construction, cache writes, and retired-index destruction run
 on bounded workers. Completed generations return to the event loop for
 publication. Query handlers run synchronously against the published index. The
 `base-db` crate contains Salsa infrastructure, but the running server does not
-currently depend on it. Its query path uses the VFS, overlay, and eagerly loaded
-global SCIP index directly.
+currently depend on it. For Bazel workspaces, the primary navigation backend is
+[partitioned SQLite](docs/index-cache.md). The server builds and refreshes SQLite in bounded
+groups of SCIP shards. A verified SQLite generation
+serves all nine operations without restoring the full snapshot on restart.
+Use `jabar status` to inspect `indexBackend` and `shardsVerified`.
 
 Two Java-specific design constraints shape the index:
 
@@ -231,9 +234,20 @@ whose mnemonic is `Javac`; an ECJ target with a different action mnemonic may
 be skipped before its options are examined. Both behaviors need verification
 against representative targets.
 
-The ECJ option policy belongs in a maintained aspect or upstream change, with
-tests for the actual toolchain and flags. Hand-editing `.jabar/aspects/` is not a
-supported workaround: Jabar overwrites that copy on the next index build.
+For the Monolith, pass `--config=local_javac` to the Bazel aspect build to
+select its javac toolchain and bypass ECJ. Also pass
+`--repo_env=BAZEL_JAVAC_DISABLE=` to clear any override that forces ECJ;
+that override takes precedence over enabling javac. The Monolith's
+`local_javac` configuration enables javac and header compilation and disables
+Error Prone. This is a workspace-defined configuration, not a built-in Bazel
+option available in every repository. See the
+[monolith indexing recipe](docs/monolith-measurement-runbook.md#javac-indexing--fresh-build-parity-scip-java)
+for the command and how to serve the resulting shards with `index.auto=false`.
+
+For targets that still use ECJ, any option translation belongs in a maintained
+aspect or upstream change, with tests for the actual toolchain and flags.
+Hand-editing `.jabar/aspects/` is not a supported workaround: Jabar overwrites
+that copy on the next index build.
 `--keep_going` permits partial output, so the build must also report failed and
 skipped targets rather than silently presenting their symbols as absent. The
 work and acceptance criteria are in [`docs/monolith-roadmap.md`](docs/monolith-roadmap.md).
