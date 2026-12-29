@@ -24,7 +24,7 @@ use crate::config::Config;
 // Rebuild older snapshots, which could silently omit typed-range occurrences.
 const VERSION: u32 = 4;
 // Partitioned definition generations are incompatible with earlier formats.
-const DEFINITION_VERSION: u32 = 8;
+const DEFINITION_VERSION: u32 = 9;
 const MAGIC: &[u8; 8] = b"JABARIDX";
 static NEXT_GENERATION: AtomicU64 = AtomicU64::new(0);
 
@@ -160,8 +160,7 @@ pub fn load_definitions(
     let Some(folder) = current_generation(&definition_cache_dir(root))? else {
         return Ok(None);
     };
-    let manifest: DefinitionManifest =
-        serde_json::from_slice(&fs::read(folder.join("manifest.json"))?)?;
+    let manifest: DefinitionManifest = read_manifest(&folder)?;
     if manifest.version != DEFINITION_VERSION
         || manifest.key != *key
         || !key.still_current(root, dir)
@@ -263,13 +262,12 @@ fn publish_segments(
     if !is_current() {
         return Err(io::Error::other("definition cache generation superseded"));
     }
-    let cache = definition_cache_dir(root);
-    fs::create_dir_all(&cache)?;
+    let cache = paths::workspace::directory(root, ".jabar/index/definitions")?;
     let lock = OpenOptions::new()
         .create(true)
         .write(true)
         .truncate(false)
-        .open(cache.join("PUBLISH.lock"))?;
+        .open(paths::workspace::checked_path(&cache, Path::new("PUBLISH.lock"))?)?;
     lock.lock()?;
     if !is_current() || !key.still_current(root, dir) {
         return Err(io::Error::other("definition cache generation superseded"));
@@ -280,18 +278,18 @@ fn publish_segments(
         let entry = entry?;
         let name = entry.file_name();
         let name = name.to_string_lossy();
-        if name.starts_with("g-") && name.ends_with("-tmp") && entry.file_type()?.is_dir() {
-            fs::remove_dir_all(entry.path())?;
-        } else if name.starts_with("CURRENT-g-")
-            && name.ends_with("-tmp")
-            && entry.file_type()?.is_file()
-        {
-            fs::remove_file(entry.path())?;
+        if let Some(id) = name.strip_suffix("-tmp") {
+            if generation_name(id) && entry.file_type()?.is_dir() {
+                remove_generation(&entry.path());
+            } else if id.strip_prefix("CURRENT-").is_some_and(generation_name)
+                && entry.file_type()?.is_file()
+            {
+                fs::remove_file(entry.path())?;
+            }
         }
     }
     let previous = current_generation(&cache)?.and_then(|folder| {
-        let manifest: DefinitionManifest =
-            serde_json::from_slice(&fs::read(folder.join("manifest.json")).ok()?).ok()?;
+        let manifest: DefinitionManifest = read_manifest(&folder).ok()?;
         (manifest.version == DEFINITION_VERSION
             && manifest.key == *key
             && manifest.segments.as_ref()?.valid(manifest.shards.len(), manifest.pieces.len())
@@ -361,7 +359,7 @@ fn publish_segments(
         fs::rename(&staging, cache.join(&generation))?;
         File::open(&cache)?.sync_all()?;
         let pointer = cache.join(format!("CURRENT-{generation}-tmp"));
-        let mut current = File::create(&pointer)?;
+        let mut current = File::create_new(&pointer)?;
         current.write_all(generation.as_bytes())?;
         current.sync_all()?;
         if !is_current() || !key.still_current(root, dir) {
@@ -375,9 +373,9 @@ fn publish_segments(
         Ok(())
     })();
     if result.is_err() {
-        let _ = fs::remove_dir_all(&staging);
+        remove_generation(&staging);
         if !published {
-            let _ = fs::remove_dir_all(cache.join(&generation));
+            remove_generation(&cache.join(&generation));
         }
     }
     result
@@ -387,16 +385,31 @@ fn publish_segments(
 /// generations remain as a fallback for manual inspection and are pruned by a
 /// later successful store.
 pub fn invalidate(root: &Path) {
-    let _ = fs::remove_file(cache_dir(root).join("CURRENT"));
-    let _ = fs::remove_file(definition_cache_dir(root).join("CURRENT"));
+    for name in [".jabar/index/cache/CURRENT", ".jabar/index/definitions/CURRENT"] {
+        if let Ok(pointer) = paths::workspace::checked_path(root, Path::new(name)) {
+            let _ = fs::remove_file(pointer);
+        }
+    }
 }
 
 fn current_cache(root: &Path) -> io::Result<Option<PathBuf>> {
     current_generation(&cache_dir(root))
 }
 
+fn read_manifest<T: serde::de::DeserializeOwned>(dir: &Path) -> io::Result<T> {
+    let bytes = paths::workspace::read(dir, "manifest.json", 64 * 1024 * 1024)?;
+    Ok(serde_json::from_slice(&bytes)?)
+}
+
+fn read_pointer(cache: &Path) -> io::Result<String> {
+    String::from_utf8(paths::workspace::read(cache, "CURRENT", 128)?).map_err(io::Error::other)
+}
+
 fn current_generation(cache: &Path) -> io::Result<Option<PathBuf>> {
-    let generation = match fs::read_to_string(cache.join("CURRENT")) {
+    let root = cache.ancestors().nth(3).ok_or_else(|| io::Error::other("invalid cache root"))?;
+    let relative = cache.strip_prefix(root).map_err(io::Error::other)?;
+    paths::workspace::checked_path(root, relative)?;
+    let generation = match read_pointer(cache) {
         Ok(generation) => generation,
         Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(err) => return Err(err),
@@ -407,7 +420,10 @@ fn current_generation(cache: &Path) -> io::Result<Option<PathBuf>> {
     {
         return Ok(None);
     }
-    let dir = cache.join(generation);
+    let dir = paths::workspace::checked_path(cache, Path::new(generation))?;
+    for name in ["manifest.json", "index.bin", "pieces"] {
+        paths::workspace::checked_path(&dir, Path::new(name))?;
+    }
     Ok(Some(dir))
 }
 
@@ -421,9 +437,7 @@ pub fn cached_navigation_options(root: &Path) -> Option<serde_json::Value> {
         version: u32,
     }
     let read = |dir: PathBuf, version: u32| {
-        let header: Header =
-            serde_json::from_reader(BufReader::new(File::open(dir.join("manifest.json")).ok()?))
-                .ok()?;
+        let header: Header = read_manifest(&dir).ok()?;
         (header.version == version).then_some(header.key)
     };
     // A snapshot can be newer while SQLite publication is in flight.
@@ -437,16 +451,14 @@ pub fn cached_navigation_options(root: &Path) -> Option<serde_json::Value> {
     {
         return None;
     }
-    Some(
-        serde_json::json!({"bazel":key.bazel,"index":{"auto":false,"targets":key.targets,"scipJava":key.scip_java}}),
-    )
+    Some(serde_json::json!({"index":{"auto":false,"targets":key.targets}}))
 }
 
 /// Returns a validated snapshot, or a miss. Corruption never prevents a shard
 /// fallback, and no recursive filesystem walk occurs on this path.
 pub fn load(root: &Path, key: &CacheKey) -> io::Result<Option<CacheHit>> {
     let Some(dir) = current_cache(root)? else { return Ok(None) };
-    let manifest: Manifest = serde_json::from_slice(&fs::read(dir.join("manifest.json"))?)?;
+    let manifest: Manifest = read_manifest(&dir)?;
     if manifest.version != VERSION || manifest.key != *key {
         return Ok(None);
     }
@@ -485,8 +497,7 @@ pub fn store(
     if !is_current() {
         return Err(io::Error::other("cache generation was superseded before serialization"));
     }
-    let cache = cache_dir(root);
-    fs::create_dir_all(&cache)?;
+    let cache = paths::workspace::directory(root, ".jabar/index/cache")?;
     let generation = format!(
         "g-{}-{}-{}",
         SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos(),
@@ -539,15 +550,18 @@ pub fn store(
             .create(true)
             .write(true)
             .truncate(false)
-            .open(cache.join("PUBLISH.lock"))?;
+            .open(paths::workspace::checked_path(&cache, Path::new("PUBLISH.lock"))?)?;
         lock.lock()?;
-        if !is_current() || !key.still_current(root, dir) {
+        if !is_current()
+            || !key.still_current(root, dir)
+            || SymbolIndex::scan_shards(dir)? != shards
+        {
             return Err(io::Error::other("cache generation superseded before publication"));
         }
         fs::rename(&staging, cache.join(&generation))?;
 
         let pointer = cache.join(format!("CURRENT-{generation}-tmp"));
-        let mut current = File::create(&pointer)?;
+        let mut current = File::create_new(&pointer)?;
         current.write_all(generation.as_bytes())?;
         current.sync_all()?;
         if !is_current() || !key.still_current(root, dir) {
@@ -559,8 +573,7 @@ pub fn store(
         Ok(())
     })();
     if result.is_err() {
-        let _ = fs::remove_dir_all(&staging);
-        let _ = fs::remove_dir_all(cache.join(&generation));
+        remove_generation(&staging);
     }
     result
 }
@@ -598,14 +611,56 @@ impl<W: Write, F: Fn() -> bool> Write for CurrentWriter<'_, W, F> {
     }
 }
 
+fn generation_name(name: &str) -> bool {
+    let mut parts = name.split('-');
+    parts.next() == Some("g")
+        && (0..3).all(|_| {
+            parts.next().is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+        })
+        && parts.next().is_none()
+}
+
+// Remove only files Jabar creates. Preserve foreign files even in a
+// directory whose name happens to resemble a generation.
+fn remove_generation(path: &Path) {
+    if !path.symlink_metadata().is_ok_and(|m| m.is_dir()) {
+        return;
+    }
+    let pieces = path.join("pieces");
+    if pieces.symlink_metadata().is_ok_and(|m| m.is_dir())
+        && let Ok(entries) = fs::read_dir(&pieces)
+    {
+        for entry in entries.flatten() {
+            let filename = entry.file_name();
+            if filename
+                .to_str()
+                .and_then(|s| s.strip_prefix("part-"))
+                .and_then(|s| s.strip_suffix(".sqlite"))
+                .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+            {
+                let _ = fs::remove_file(entry.path());
+            }
+        }
+        let _ = fs::remove_dir(pieces);
+    }
+    for file in ["index.bin", "manifest.json"] {
+        let _ = fs::remove_file(path.join(file));
+    }
+    let _ = fs::remove_dir(path);
+}
+
 fn cleanup(cache: &Path, keep_fallback: bool) {
-    let current = fs::read_to_string(cache.join("CURRENT")).unwrap_or_default();
+    let current = match read_pointer(cache) {
+        Ok(name) => name,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => String::new(),
+        Err(_) => return,
+    };
     let Ok(entries) = fs::read_dir(cache) else { return };
     let mut generations: Vec<_> = entries
         .flatten()
         .filter_map(|entry| {
             let name = entry.file_name().to_str()?.to_owned();
-            (entry.file_type().ok()?.is_dir() && name.starts_with("g-") && !name.ends_with("-tmp"))
+            (entry.file_type().ok()?.is_dir() && generation_name(&name))
                 .then_some((name, entry.path()))
         })
         .collect();
@@ -619,7 +674,7 @@ fn cleanup(cache: &Path, keep_fallback: bool) {
             kept_fallback = true;
             continue;
         }
-        let _ = fs::remove_dir_all(path);
+        remove_generation(&path);
     }
 }
 
@@ -1029,9 +1084,9 @@ mod tests {
     fn definition_publisher_removes_abandoned_staging_under_lock() {
         let (temp, dir, key, index) = fixture();
         let cache = definition_cache_dir(temp.path());
-        let staging = cache.join("g-abandoned-tmp");
+        let staging = cache.join("g-1-2-3-tmp");
         fs::create_dir_all(&staging).unwrap();
-        fs::write(staging.join("partial.sqlite"), b"partial").unwrap();
+        fs::write(staging.join("manifest.json"), b"partial").unwrap();
         store_definitions(temp.path(), &dir, &key, &[], &index, || true).unwrap();
         assert!(!staging.exists());
         assert!(load_definitions(temp.path(), &dir, &key).unwrap().is_some());
@@ -1060,6 +1115,33 @@ mod tests {
     }
 
     #[test]
+    fn cleanup_preserves_unrelated_files() {
+        let (temp, dir, key, index) = fixture();
+        let cache = definition_cache_dir(temp.path());
+        let names = ["g-user-project", "g-1-2-3", "g-1-2-4-tmp"];
+        for name in names {
+            let folder = cache.join(name);
+            fs::create_dir_all(&folder).unwrap();
+            fs::write(folder.join("notes.txt"), "keep").unwrap();
+        }
+        store_definitions(temp.path(), &dir, &key, &[], &index, || true).unwrap();
+        for name in names {
+            assert!(cache.join(name).join("notes.txt").exists());
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinked_cache_parent_is_rejected() {
+        let (temp, dir, key, index) = fixture();
+        let other = tempfile::tempdir().unwrap();
+        std::os::unix::fs::symlink(other.path(), temp.path().join(".jabar")).unwrap();
+        assert!(store(temp.path(), &dir, &key, &[], &index, || true).is_err());
+        assert!(store_definitions(temp.path(), &dir, &key, &[], &index, || true).is_err());
+        assert!(fs::read_dir(other.path()).unwrap().next().is_none());
+    }
+
+    #[test]
     fn navigation_reuses_only_the_matching_default_tree_without_enabling_builds() {
         let (temp, dir, mut key, index) = fixture();
         let root = temp.path().canonicalize().unwrap();
@@ -1070,7 +1152,9 @@ mod tests {
         let opts = cached_navigation_options(&root).unwrap();
         let config = Config::from_initialization_options(Some(&opts));
         assert!(!config.index.auto);
-        assert_eq!(CacheKey::new(&root, &dir, &config).unwrap(), key);
+        assert!(config.bazel.is_none());
+        assert!(config.index.scip_java.is_none());
+        assert_eq!(config.index.targets, key.targets);
         key.output_base = Some("/custom".into());
         store(&root, &dir, &key, &[], &index, || true).unwrap();
         assert!(cached_navigation_options(&root).is_none());

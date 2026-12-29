@@ -276,3 +276,403 @@ fn shared_stdio_auto_starts_and_keeps_edits_and_shutdown_private() {
     assert_eq!(after["openDocuments"], 0);
     run(&root, &["stop"]);
 }
+
+fn fanout() -> tempfile::TempDir {
+    use scip::types::symbol_information::Kind;
+    use scip::types::{Document, Index, Occurrence, SymbolInformation, SymbolRole};
+    let root = tempfile::tempdir().unwrap();
+    let src = root.path().join("src");
+    let bin = root.path().join("bazel-bin");
+    std::fs::create_dir(&src).unwrap();
+    std::fs::create_dir(&bin).unwrap();
+    std::fs::write(root.path().join("MODULE.bazel"), "").unwrap();
+    let mut shard = Index::new();
+    let mut target = Document::new();
+    target.relative_path = "src/Target.java".into();
+    std::fs::write(
+        src.join("Target.java"),
+        "class Target { static void call() {} static void unused() {} }",
+    )
+    .unwrap();
+    let method = "semanticdb maven . . Target#call().";
+    for (name, start) in [("call", 27), ("unused", 49)] {
+        let mut info = SymbolInformation::new();
+        info.symbol = format!("semanticdb maven . . Target#{name}().");
+        info.display_name = name.into();
+        info.kind = Kind::StaticMethod.into();
+        let mut def = Occurrence::new();
+        def.symbol = info.symbol.clone();
+        def.range = vec![0, start, start + name.len() as i32];
+        def.symbol_roles = SymbolRole::Definition as i32;
+        target.symbols.push(info);
+        target.occurrences.push(def);
+    }
+    shard.documents.push(target);
+    for i in 0..103 {
+        let name = format!("Caller{i:03}");
+        let text = format!("class {name} {{ void invoke() {{ Target.call(); }} }}");
+        let mut doc = Document::new();
+        doc.relative_path = format!("src/{name}.java");
+        std::fs::write(root.path().join(&doc.relative_path), &text).unwrap();
+        for (label, kind, symbol) in [
+            (name.as_str(), Kind::Class, format!("semanticdb maven . . {name}#")),
+            ("invoke", Kind::Method, format!("semanticdb maven . . {name}#invoke().")),
+        ] {
+            let mut info = SymbolInformation::new();
+            info.symbol = symbol;
+            info.display_name = label.into();
+            info.kind = kind.into();
+            let mut def = Occurrence::new();
+            def.symbol = info.symbol.clone();
+            let start = text.find(label).unwrap() as i32;
+            def.range = vec![0, start, start + label.len() as i32];
+            def.enclosing_range = vec![0, start, text.len() as i32 - 1];
+            def.symbol_roles = SymbolRole::Definition as i32;
+            doc.occurrences.push(def);
+            doc.symbols.push(info);
+        }
+        let mut call = Occurrence::new();
+        call.symbol = method.into();
+        let start = text.find("call").unwrap() as i32;
+        call.range = vec![0, start, start + 4];
+        doc.occurrences.push(call);
+        shard.documents.push(doc);
+    }
+    std::fs::write(bin.join("fanout.scip"), shard.write_to_bytes().unwrap()).unwrap();
+    root
+}
+
+#[test]
+fn fanout_and_external_edits() {
+    let root = fanout();
+    let refs =
+        |column| run(&root, &["references", "src/Target.java", "0", column, "--limit", "200"]);
+    let start = Instant::now();
+    assert_eq!(refs("27")["total"], 103);
+    eprintln!("cold references {:?}", start.elapsed());
+    let status = run(&root, &["status"]);
+    assert_eq!(status["indexBackend"], "sqlite");
+    for args in [
+        &["symbol", "Caller"][..],
+        &["callers", "src/Target.java", "0", "27"],
+        &["references", "src/Target.java", "0", "27"],
+    ] {
+        let mut samples = Vec::new();
+        for _ in 0..10 {
+            let start = Instant::now();
+            let result = run(&root, args);
+            samples.push(start.elapsed());
+            if let Some(array) = result.as_array() {
+                assert_eq!(array.len(), if args[0] == "symbol" { 50 } else { 100 });
+            }
+        }
+        samples.sort();
+        eprintln!("{} median {:?} max {:?}", args[0], samples[5], samples[9]);
+    }
+    for args in [
+        &["symbol", "Caller", "--all", "--limit", "25"][..],
+        &["callers", "src/Target.java", "0", "27", "--all", "--limit", "25"],
+        &["references", "src/Target.java", "0", "27", "--all", "--limit", "25"],
+    ] {
+        let page = run(&root, args);
+        assert_eq!(page["total"], 103);
+        assert_eq!(page["returned"], 103);
+        assert_eq!(page["truncated"], false);
+        let rows = page["results"].as_array().unwrap();
+        assert_eq!(
+            rows.iter().map(Value::to_string).collect::<std::collections::HashSet<_>>().len(),
+            103
+        );
+    }
+    let result = command(&root)
+        .args(["references", "src/Target.java", "0", "27", "--require-fresh", "--require-complete"])
+        .output()
+        .unwrap();
+    assert_eq!(result.status.code(), Some(2));
+    assert_eq!(
+        serde_json::from_slice::<Value>(&result.stdout).unwrap()["status"],
+        "requirements_unsatisfied"
+    );
+    let first = run(&root, &["symbol", "Caller", "--limit", "2"]);
+    let cursor = first["nextCursor"].as_str().unwrap();
+    let changed = command(&root).args(["symbol", "Other", "--cursor", cursor]).output().unwrap();
+    assert_eq!(changed.status.code(), Some(2));
+    assert_eq!(
+        serde_json::from_slice::<Value>(&changed.stdout).unwrap()["status"],
+        "cursor_expired"
+    );
+    for i in 0..103 {
+        let name = format!("Caller{i:03}");
+        let call = if i == 0 { "Target.unused();" } else { "" };
+        std::fs::write(
+            root.path().join(format!("src/{name}.java")),
+            format!("class {name} {{ void invoke() {{ {call} }} }}"),
+        )
+        .unwrap();
+    }
+    for _ in 0..2 {
+        let removed = refs("27");
+        assert_eq!(removed["total"], 0);
+        assert_eq!(removed["staleResultsSuppressed"], 103);
+        assert_eq!(removed["status"], "stale");
+        assert_eq!(run(&root, &["callers", "src/Target.java", "0", "27"]), json!([]));
+        assert_eq!(run(&root, &["symbol", "Caller000"])[0]["name"], "Caller000");
+        let status = run(&root, &["status"]);
+        assert_eq!(status["staleDocuments"], 103);
+        assert_eq!(status["shardsVerified"], true);
+        run(&root, &["stop"]);
+    }
+}
+
+#[test]
+fn source_only_navigation_survives_restart_and_external_edits() {
+    let root = tempfile::tempdir().unwrap();
+    let src = root.path().join("src");
+    std::fs::create_dir_all(&src).unwrap();
+    std::fs::create_dir(root.path().join(".git")).unwrap();
+    std::fs::write(root.path().join(".gitignore"), "Ignore.java\n").unwrap();
+    std::fs::write(src.join("Ignore.java"), "class Ignored {}").unwrap();
+    std::fs::write(src.join("Service.java"), "package example; class Service { void pay() {} }")
+        .unwrap();
+    assert_eq!(run(&root, &["symbol", "Service"])[0]["name"], "Service");
+    assert_eq!(run(&root, &["outline", "src/Service.java"])[0]["children"][0]["name"], "pay");
+    assert_eq!(run(&root, &["symbol", "Ignored"]), json!([]));
+    run(&root, &["stop"]);
+    assert_eq!(run(&root, &["symbol", "Service"])[0]["name"], "Service");
+    assert_eq!(run(&root, &["status"])["native"]["reused"], 1);
+    std::fs::write(src.join("New.java"), "class New { void unfinished() {").unwrap();
+    std::fs::remove_file(src.join("Service.java")).unwrap();
+    assert_eq!(run(&root, &["reindex", "--file", "src/New.java"])["scheduled"], true);
+    let deadline = Instant::now() + Duration::from_secs(6);
+    while run(&root, &["symbol", "New"]) == json!([]) {
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert_eq!(run(&root, &["symbol", "Service"]), json!([]));
+    run(&root, &["stop"]);
+}
+
+#[cfg(feature = "native-semantic")]
+#[test]
+fn native_semantics_resolve_cross_file_edits() {
+    let root = tempfile::tempdir().unwrap();
+    let src = root.path().join("src");
+    std::fs::create_dir(&src).unwrap();
+    std::fs::write(
+        src.join("Target.java"),
+        "class Target { static void call() {} static void unused() {} }",
+    )
+    .unwrap();
+    let caller = src.join("Caller.java");
+    std::fs::write(&caller, "class Caller { void invoke() { Target.call(); } }").unwrap();
+    let config = root.path().join("config.json");
+    std::fs::write(
+        &config,
+        json!({"index":{"mode":"native","native":{"semanticEngine":"ristretto"}}}).to_string(),
+    )
+    .unwrap();
+    run(&root, &["start", config.to_str().unwrap()]);
+    let lookup = |column| {
+        let deadline = Instant::now() + Duration::from_secs(8);
+        loop {
+            let page = run(&root, &["references", "Target.java", "0", column, "--extended"]);
+            if page["status"] != "index_loading" {
+                return page;
+            }
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(25));
+        }
+    };
+    let first = lookup("27");
+    assert_eq!(first["resolution"], "native_resolved");
+    assert_eq!(first["total"], 1);
+    std::fs::write(&caller, "class Caller { void invoke() { Target.unused(); } }").unwrap();
+    assert_eq!(lookup("27")["total"], 0);
+    assert_eq!(lookup("49")["total"], 1);
+    assert_eq!(
+        run(&root, &["references", "Target.java", "0", "49"])["locations"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    let definition = run(&root, &["definition", "Caller.java", "0", "38", "--extended"]);
+    assert_eq!(definition["results"][0]["range"]["start"]["character"], 49);
+    run(&root, &["stop"]);
+}
+
+#[test]
+fn a_running_source_daemon_adopts_new_shards() {
+    let root = fanout();
+    let bin = root.path().join("bazel-bin");
+    let data = std::fs::read(bin.join("fanout.scip")).unwrap();
+    std::fs::remove_file(bin.join("fanout.scip")).unwrap();
+    let before = run(&root, &["symbol", "Caller", "--extended"]);
+    assert_eq!(before["resolution"], "syntactic_declaration");
+    let pid = run(&root, &["status"])["daemonPid"].clone();
+    std::fs::write(bin.join("fanout.scip"), data).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let status = run(&root, &["status"]);
+        if status["indexBackend"] == "sqlite" {
+            assert_eq!(status["daemonPid"], pid);
+            break;
+        }
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert_eq!(run(&root, &["references", "src/Target.java", "0", "27"])["total"], 103);
+    run(&root, &["stop"]);
+}
+
+#[test]
+fn stale_filtering_preserves_pages_and_restores_declarations() {
+    let root = fanout();
+    let caller = root.path().join("src/Caller000.java");
+    let original = std::fs::read(&caller).unwrap();
+    let first = run(&root, &["symbol", "Caller000"]);
+    assert_eq!(first[0]["name"], "Caller000");
+    std::fs::write(&caller, "class Changed {}").unwrap();
+    let page =
+        run(&root, &["references", "src/Target.java", "0", "27", "--extended", "--limit", "1"]);
+    assert_eq!(page["staleResultsSuppressed"], 1);
+    let next = run(
+        &root,
+        &[
+            "references",
+            "src/Target.java",
+            "0",
+            "27",
+            "--extended",
+            "--limit",
+            "1",
+            "--cursor",
+            page["nextCursor"].as_str().unwrap(),
+        ],
+    );
+    assert_eq!(next["total"], 102);
+    assert_ne!(page["results"], next["results"]);
+    assert_eq!(run(&root, &["symbol", "Caller000"]), json!([]));
+    std::fs::write(&caller, original).unwrap();
+    assert_eq!(run(&root, &["symbol", "Caller000"]), first);
+    assert_eq!(run(&root, &["status"])["staleDocuments"], 0);
+    run(&root, &["stop"]);
+}
+
+#[test]
+fn native_outlines_are_bounded_and_strict_queries_fail_closed() {
+    let root = workspace();
+    let src = root.path().join("src");
+    let other = tempfile::tempdir().unwrap();
+    std::fs::write(other.path().join("External.java"), "class External {}").unwrap();
+    std::os::unix::fs::symlink(other.path(), src.join("link")).unwrap();
+    let file = std::fs::File::create(src.join("Large.java")).unwrap();
+    std::io::Write::write_all(&mut &file, b"class Large {}").unwrap();
+    file.set_len(8 * 1024 * 1024 + 1).unwrap();
+    run(&root, &["start", "--mode", "native"]);
+    for path in ["src/link/External.java", "src/Large.java", "src/Missing.java"] {
+        let result = command(&root).args(["outline", path, "--require-compiler"]).output().unwrap();
+        assert_eq!(result.status.code(), Some(2));
+        let response: Value = serde_json::from_slice(&result.stdout).unwrap();
+        assert_eq!(response["status"], "requirements_unsatisfied");
+        assert_eq!(response["results"], json!([]));
+        assert_eq!(run(&root, &["outline", path]), json!([]));
+    }
+    run(&root, &["stop"]);
+}
+
+#[test]
+fn mixed_pages_keep_native_evidence_and_strict_queries_reject_it() {
+    let root = workspace();
+    std::fs::write(root.path().join("src/FooNew.java"), "class FooNew {}").unwrap();
+    std::fs::write(root.path().join("src/Empty.java"), "// no symbols").unwrap();
+    let q = run(&root, &["symbol", "Foo", "--all", "--limit", "1"]);
+    assert_eq!(q["returned"], 2);
+    assert_eq!(q["resolution"], "syntactic_declaration");
+    assert_eq!(q["backends"].as_array().unwrap().len(), 2);
+    let result =
+        command(&root).args(["outline", "src/Empty.java", "--require-compiler"]).output().unwrap();
+    assert_eq!(result.status.code(), Some(2));
+    run(&root, &["stop"]);
+}
+
+#[test]
+fn cold_requests_wait_for_source_discovery() {
+    let root = tempfile::tempdir().unwrap();
+    std::fs::create_dir(root.path().join("src")).unwrap();
+    std::fs::write(root.path().join("src/A.java"), "class A {}").unwrap();
+    assert_eq!(run(&root, &["coverage"])["source"]["indexed"], 1);
+    run(&root, &["stop"]);
+    assert_eq!(run(&root, &["reindex", "--file", "A.java"])["scheduled"], true);
+    run(&root, &["stop"]);
+    assert_eq!(run(&root, &["explain", "--file", "A.java"])["status"], "resolved");
+    run(&root, &["stop"]);
+}
+
+#[test]
+fn sqlite_search_filters_all_changed_files_before_pagination() {
+    let root = fanout();
+    // Isolate the SQLite page from legitimate native generation changes.
+    run(&root, &["start", "--mode", "scip"]);
+    assert_eq!(run(&root, &["symbol", "Caller", "--limit", "1"])["total"], 103);
+    for file in ["Caller000.java", "Caller001.java"] {
+        std::fs::write(root.path().join("src").join(file), "class Renamed {}").unwrap();
+    }
+    let page = run(&root, &["symbol", "Caller", "--limit", "1"]);
+    assert_eq!(page["total"], 101);
+    assert_eq!(page["results"][0]["name"], "Caller002");
+    let next = run(
+        &root,
+        &["symbol", "Caller", "--limit", "1", "--cursor", page["nextCursor"].as_str().unwrap()],
+    );
+    assert_eq!(next["total"], 101);
+    assert_eq!(next["results"][0]["name"], "Caller003");
+    run(&root, &["stop"]);
+}
+
+#[test]
+fn hybrid_pages_count_off_page_native_matches_once() {
+    let root = fanout();
+    let revision = run(&root, &["symbol", "Caller", "--limit", "1"]);
+    assert_eq!(revision["total"], 103);
+    let before = run(&root, &["status"])["native"]["revision"].as_i64().unwrap();
+    for file in ["Caller000.java", "Caller001.java"] {
+        let path = root.path().join("src").join(file);
+        let text = std::fs::read_to_string(&path).unwrap();
+        std::fs::write(path, format!("{text} // edited")).unwrap();
+    }
+    run(&root, &["reindex"]);
+    let deadline = Instant::now() + Duration::from_secs(8);
+    loop {
+        let status = run(&root, &["status"]);
+        if status["native"]["revision"].as_i64().unwrap() >= before + 2
+            && status["native"]["scanning"] == false
+            && status["indexLoading"] == false
+        {
+            break;
+        }
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(30));
+    }
+    let page = run(&root, &["symbol", "Caller", "--limit", "1"]);
+    assert_eq!(page["total"], 103);
+    let next = run(
+        &root,
+        &["symbol", "Caller", "--limit", "1", "--cursor", page["nextCursor"].as_str().unwrap()],
+    );
+    assert_eq!(next["total"], 103);
+    assert_ne!(page["results"], next["results"]);
+    let all = run(&root, &["symbol", "Caller", "--limit", "1", "--all"]);
+    assert_eq!(all["returned"], 103);
+    assert_eq!(
+        all["results"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| r["name"].as_str().unwrap())
+            .collect::<std::collections::HashSet<_>>()
+            .len(),
+        103
+    );
+    run(&root, &["stop"]);
+}

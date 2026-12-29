@@ -7,6 +7,8 @@
 //! request gets exactly one response, unknown methods are refused rather than
 //! ignored, and a handler that panics does not take the session down.
 
+mod extended;
+mod symbols;
 use std::hash::{BuildHasher as _, RandomState};
 use std::panic::AssertUnwindSafe;
 use std::path::{Path, PathBuf};
@@ -27,12 +29,14 @@ use telemetry::Telemetry;
 use vfs::{Vfs, VfsPath};
 
 use crate::capabilities::{negotiate_encoding, server_capabilities, workspace_root};
-use crate::config::Config;
+use crate::config::{Config, Mode};
 use crate::documents::Documents;
+use crate::freshness::Observations;
 use crate::handlers;
 pub use crate::index_cache::cached_navigation_options;
 use crate::index_cache::{self, CacheKey};
 use crate::line_index::PositionEncoding;
+use crate::source::SourceIndex;
 use crate::uri;
 use overlay::Overlay;
 use symbol_index::{ShardMetadata, SymbolIndex};
@@ -66,9 +70,18 @@ fn is_index_query(method: &str) -> bool {
     matches!(
         method,
         "workspace/symbol"
+            | "textDocument/documentSymbol"
             | "textDocument/definition"
             | "textDocument/references"
             | "jabar/references"
+            | "jabar/query"
+            | "jabar/coverage"
+            | "jabar/explain"
+            | "jabar/reindex"
+            | "jabar/symbols"
+            | "jabar/incomingCalls"
+            | "jabar/outgoingCalls"
+            | "jabar/implementations"
             | "textDocument/hover"
             | "textDocument/implementation"
             | "textDocument/prepareCallHierarchy"
@@ -207,7 +220,13 @@ struct CacheState {
     shards: Vec<ShardMetadata>,
 }
 
+enum CompilerGeneration {
+    Memory(Box<SymbolIndex>, Vec<ShardMetadata>, Option<CacheKey>),
+    Sqlite(Box<index_cache::DefinitionHit>),
+}
+
 struct RefreshResult {
+    observations: Option<Observations>,
     revision: u64,
     result: std::io::Result<RefreshWork>,
 }
@@ -226,6 +245,9 @@ struct ExplicitLoadResult {
 }
 
 struct StartupResult {
+    coverage: Option<build_model::BuildCoverage>,
+    observations: Observations,
+    source: Option<SourceIndex>,
     revision: u64,
     outcome: StartupOutcome,
 }
@@ -244,6 +266,7 @@ fn startup_watch_dir(discovered: &Discovered) -> Option<&str> {
 enum StartupOutcome {
     Sqlite { hit: Box<index_cache::DefinitionHit>, watcher: Result<FileWatcher, String> },
     Loaded { discovered: Box<Discovered>, watcher: Result<FileWatcher, String> },
+    Native(Box<SourceIndex>),
     NoIndex,
     Failed(String),
 }
@@ -254,6 +277,7 @@ struct PendingExplicitLoad {
 }
 
 struct ExplicitGeneration {
+    observations: Observations,
     path: paths::Utf8PathBuf,
     index: Box<SymbolIndex>,
     shards: Vec<ShardMetadata>,
@@ -594,7 +618,6 @@ pub struct Server {
     encoding: PositionEncoding,
     workspace_root: Option<AbsPathBuf>,
     /// Present once a workspace root is known. Queries against it come later.
-    build: Option<BazelCli>,
     vfs: Vfs,
     documents: Documents,
     /// Files whose current source has not been incorporated into `index`.
@@ -655,24 +678,61 @@ pub struct Server {
     startup_running: bool,
     startup_state: &'static str,
     startup_error: Option<String>,
+    source: Option<SourceIndex>,
+    observations: Observations,
+    coverage: Option<build_model::BuildCoverage>,
+    external_stale: FxHashSet<String>,
     sqlite: Option<index_cache::DefinitionHit>,
     definition_write_scheduled: bool,
     definition_write_tx: Sender<DefinitionWriteResult>,
     definition_write_rx: Receiver<DefinitionWriteResult>,
     /// Index-dependent requests received while the initial index is loading.
     pending_startup_requests: Vec<Request>,
-    telemetry: Telemetry,
+    telemetry: Arc<Telemetry>,
     shutdown_requested: bool,
 }
 
 impl Server {
     /// Starts one background startup generation after `initialize` has replied.
     fn schedule_startup(&mut self) {
+        self.start_index(None);
+    }
+
+    fn start_index(&mut self, target: Option<String>) {
         let Some(root) = self.workspace_root.clone() else {
             return;
         };
-        let config = self.config.clone();
-        self.schedule_startup_work(move || {
+        let mut config = self.config.clone();
+        let retry = self.source.is_some();
+        if retry {
+            config.index.auto = false;
+        }
+        let scope = target
+            .clone()
+            .map(|target| vec![target])
+            .unwrap_or_else(|| config.index.targets.clone());
+        self.schedule_startup_work(scope, move || {
+            if let Some(target) = target {
+                let mut build = config.clone();
+                build.index.targets = vec![target];
+                build_index(&root, &build)?;
+                config.index.auto = false;
+            }
+            let source = || {
+                if retry {
+                    return Ok(StartupOutcome::NoIndex);
+                }
+                SourceIndex::start(Path::new(root.as_str()), &config.index.native)
+                    .map(|index| {
+                        index.map_or(StartupOutcome::NoIndex, |i| {
+                            StartupOutcome::Native(Box::new(i))
+                        })
+                    })
+                    .map_err(|e| e.to_string())
+            };
+            if config.index.mode == Mode::Native {
+                return source();
+            }
             let output = bazel_index_dir(&root, &config);
             if let Some(dir) = &output {
                 let workspace = Path::new(root.as_str());
@@ -693,10 +753,21 @@ impl Server {
             }
             let mut discovered = discover_at(&root, &config, output);
             if discovered.is_none() && config.index.auto {
-                build_index(&root, &config)?;
+                if let Err(err) = build_index(&root, &config) {
+                    if config.index.mode == Mode::Scip {
+                        return Err(err);
+                    }
+                    tracing::warn!(%err,"compiler indexing failed; using source declarations");
+                }
                 discovered = discover_index(&root, &config);
             }
-            let Some(discovered) = discovered else { return Ok(StartupOutcome::NoIndex) };
+            let Some(discovered) = discovered else {
+                return if config.index.mode == Mode::Scip {
+                    Ok(StartupOutcome::NoIndex)
+                } else {
+                    source()
+                };
+            };
             let watch_dir = startup_watch_dir(&discovered);
             let watch_path = watch_dir.map(paths::Utf8Path::new).and_then(paths::AbsPath::try_new);
             let watcher_timer = crate::bench::start();
@@ -722,6 +793,7 @@ impl Server {
 
     fn schedule_startup_work(
         &mut self,
+        scope: Vec<String>,
         work: impl FnOnce() -> Result<StartupOutcome, String> + Send + 'static,
     ) {
         if self.startup_running || self.refresh_running || self.explicit_load_running {
@@ -734,6 +806,9 @@ impl Server {
         self.startup_state = "loading";
         self.startup_error = None;
         let timer = crate::bench::start();
+        let root = self.workspace_root.clone();
+        let config = self.config.clone();
+        let need_source = self.source.is_none();
         std::thread::spawn(move || {
             let outcome = std::panic::catch_unwind(AssertUnwindSafe(work))
                 .unwrap_or_else(|_| Err("startup index worker panicked".to_owned()))
@@ -758,6 +833,9 @@ impl Server {
                     outcome: Some("sqlite"),
                     ..Default::default()
                 },
+                StartupOutcome::Native(_) => {
+                    crate::bench::Fields { outcome: Some("native"), ..Default::default() }
+                }
                 StartupOutcome::NoIndex => crate::bench::Fields {
                     generation: Some(revision),
                     outcome: Some("no-index"),
@@ -770,7 +848,54 @@ impl Server {
                 },
             };
             crate::bench::finish("startup.load", timer, fields);
-            let _ = tx.send(StartupResult { revision, outcome });
+            let mut observations = Observations::default();
+            let mut coverage = None;
+            let mut source = None;
+            if let Some(root) = root {
+                let root = Path::new(root.as_str());
+                if config.index.mode != Mode::Native {
+                    coverage = paths::workspace::read(
+                        root,
+                        ".jabar/index/coverage-v1.json",
+                        16 * 1024 * 1024,
+                    )
+                    .ok()
+                    .and_then(|bytes| {
+                        serde_json::from_slice::<build_model::BuildCoverage>(&bytes).ok()
+                    })
+                    .filter(|report| report.schema_version == 1 && report.target_patterns == scope);
+                }
+                let snapshot = match &outcome {
+                    StartupOutcome::Sqlite { hit, .. } => {
+                        hit.index.document_paths().map_err(anyhow::Error::from).and_then(|paths| {
+                            Observations::load(root, &hit.shards, paths.into_iter())
+                        })
+                    }
+                    StartupOutcome::Loaded { discovered, .. } => Observations::load(
+                        root,
+                        &discovered.shards,
+                        discovered.index.document_paths().map(str::to_owned),
+                    ),
+                    _ => Ok(Observations::default()),
+                };
+                match snapshot {
+                    Ok(value) => observations = value,
+                    Err(e) => tracing::warn!(%e,"source observation unavailable"),
+                }
+                if need_source
+                    && matches!(config.index.mode, Mode::Hybrid | Mode::Auto)
+                    && matches!(
+                        outcome,
+                        StartupOutcome::Sqlite { .. } | StartupOutcome::Loaded { .. }
+                    )
+                {
+                    source = SourceIndex::start(root, &config.index.native).unwrap_or_else(|e| {
+                        tracing::warn!(%e,"native index unavailable");
+                        None
+                    });
+                }
+            }
+            let _ = tx.send(StartupResult { revision, outcome, observations, source, coverage });
         });
     }
 
@@ -785,6 +910,10 @@ impl Server {
             return;
         }
         self.startup_running = false;
+        self.coverage = result.coverage;
+        if result.source.is_some() {
+            self.source = result.source;
+        }
         match result.outcome {
             StartupOutcome::Loaded { discovered, watcher } => {
                 tracing::info!(
@@ -799,41 +928,45 @@ impl Server {
                 // recomputes freshness for a newly built generation, but this
                 // startup generation cannot make those concurrent edits current.
                 let stale_during_startup = self.stale_documents.clone();
-                self.adopt_discovered(*discovered, watcher);
+                self.adopt_discovered(*discovered, watcher, result.observations);
                 self.stale_documents.extend(stale_during_startup);
                 self.startup_state = "ready";
             }
             StartupOutcome::Sqlite { hit, watcher } => {
-                let root = PathBuf::from(
-                    self.workspace_root.as_ref().expect("startup workspace").as_str(),
-                );
                 self.index_dir = Some(
                     paths::Utf8PathBuf::from_path_buf(hit.dir.clone())
                         .expect("UTF-8 Bazel directory"),
                 );
                 self.cache = Some(CacheState {
-                    root,
+                    root: PathBuf::from(
+                        self.workspace_root.as_ref().expect("startup workspace").as_str(),
+                    ),
                     dir: hit.dir.clone(),
                     key: hit.key.clone(),
                     shards: hit.shards.clone(),
                 });
-                self.index_shards = Some(hit.shards.clone());
-                self.provenance = Some(hit.key.clone());
                 self.cache_hit = !hit.reconciled;
-                self.shards_verified = hit.reconciled;
-                self.refresh_intent =
-                    if hit.reconciled { RefreshIntent::Idle } else { RefreshIntent::Retry };
-                self.definition_write_scheduled = true;
-                self.sqlite = Some(*hit);
+                let verified = hit.reconciled;
+                let stale_during_startup = self.stale_documents.clone();
+                self.publish_generation(
+                    CompilerGeneration::Sqlite(hit),
+                    result.observations,
+                    verified,
+                );
+                self.stale_documents.extend(stale_during_startup);
+                self.install_watcher(watcher);
                 self.startup_state = "ready";
-                match watcher {
-                    Ok(watcher) => self.watcher = Some(watcher),
-                    Err(err) => tracing::warn!(%err,"workspace watcher unavailable"),
-                }
-                if !self.shards_verified {
+                if !verified {
                     self.schedule_index_refresh(false, false);
                 }
             }
+            StartupOutcome::Native(index) => {
+                if self.source.is_none() {
+                    self.source = Some(*index);
+                }
+                self.startup_state = "ready";
+            }
+            StartupOutcome::NoIndex if self.source.is_some() => self.startup_state = "ready",
             StartupOutcome::NoIndex => {
                 self.startup_state = "no-index";
                 tracing::info!("no index found; run the SCIP aspect or call `jabar/loadIndex`");
@@ -867,7 +1000,6 @@ impl Server {
         encoding: PositionEncoding,
         workspace_root: Option<AbsPathBuf>,
     ) -> Server {
-        let build = workspace_root.clone().map(BazelCli::new);
         let (refresh_tx, refresh_rx) = crossbeam_channel::unbounded();
         let (explicit_load_tx, explicit_load_rx) = crossbeam_channel::unbounded();
         let (startup_tx, startup_rx) = crossbeam_channel::bounded(1);
@@ -902,7 +1034,6 @@ impl Server {
             sender,
             encoding,
             workspace_root,
-            build,
             vfs: Vfs::default(),
             documents: Documents::default(),
             stale_documents: FxHashSet::default(),
@@ -935,6 +1066,10 @@ impl Server {
             startup_running: false,
             startup_state: "unavailable",
             startup_error: None,
+            source: None,
+            observations: Observations::default(),
+            coverage: None,
+            external_stale: FxHashSet::default(),
             sqlite: None,
             definition_write_scheduled: false,
             definition_write_tx,
@@ -945,7 +1080,7 @@ impl Server {
             supports_progress: false,
             watcher: None,
             index_dir: None,
-            telemetry: Telemetry::new(),
+            telemetry: Arc::new(Telemetry::new()),
             shutdown_requested: false,
         }
     }
@@ -960,6 +1095,7 @@ impl Server {
     /// flight when the user quits should get an error, not a dead socket.
     fn run(mut self, connection: &Connection, daemon: bool) -> anyhow::Result<()> {
         let refresh_tick = crossbeam_channel::tick(Duration::from_secs(300));
+        let discovery_tick = crossbeam_channel::tick(Duration::from_secs(5));
         // The heartbeat measures event-loop scheduling lateness for the
         // benchmark protocol. Armed only under `JABAR_BENCH_LOG`, so a
         // production session never wakes the loop every 20ms.
@@ -1015,6 +1151,10 @@ impl Server {
                     if let Ok(result) = result {
                         self.on_definition_write(result);
                     }
+                    continue;
+                },
+                recv(discovery_tick) -> _ => {
+                    self.discover_new_shards();
                     continue;
                 },
                 recv(refresh_tick) -> _ => {
@@ -1078,6 +1218,27 @@ impl Server {
                     tracing::warn!(id = ?response.id, "unsolicited response");
                 }
             }
+        }
+    }
+
+    fn discover_new_shards(&mut self) {
+        if self.config.index.mode == Mode::Native
+            || self.index.is_some()
+            || self.sqlite.is_some()
+            || self.refresh_intent == RefreshIntent::AwaitingBuild
+            || self.source.is_none()
+        {
+            return;
+        }
+        let Some(root) = &self.workspace_root else { return };
+        let manual = root.join(".jabar/index");
+        let has_shards = manual.as_utf8_path().read_dir().is_ok_and(|mut entries| {
+            entries.any(|entry| {
+                entry.is_ok_and(|e| e.path().extension().is_some_and(|ext| ext == "scip"))
+            })
+        });
+        if has_shards || root.join("bazel-bin").as_utf8_path().exists() {
+            self.schedule_startup();
         }
     }
 
@@ -1233,9 +1394,28 @@ impl Server {
         self.refresh_running = true;
         self.refresh_progress = self.begin_progress("jabar", "reloading the symbol index");
         let tx = self.refresh_tx.clone();
+        let root = self.workspace_root.clone();
         let revision = self.refresh_revision;
         std::thread::spawn(move || {
-            let _ = tx.send(RefreshResult { revision, result: work() });
+            let result = std::panic::catch_unwind(AssertUnwindSafe(work))
+                .unwrap_or_else(|_| Err(std::io::Error::other("refresh worker panicked")));
+            let observations = root.and_then(|root| {
+                let root = Path::new(root.as_str());
+                match &result {
+                    Ok(RefreshWork::Sqlite(hit)) => {
+                        hit.index.document_paths().ok().and_then(|paths| {
+                            Observations::load(root, &hit.shards, paths.into_iter()).ok()
+                        })
+                    }
+                    Ok(RefreshWork::Loaded { index, shards, .. }) => {
+                        Observations::load(root, shards, index.document_paths().map(str::to_owned))
+                            .ok()
+                    }
+                    Ok(RefreshWork::Empty { .. }) => Some(Observations::default()),
+                    _ => None,
+                }
+            });
+            let _ = tx.send(RefreshResult { revision, result, observations });
         });
     }
 
@@ -1259,6 +1439,8 @@ impl Server {
                 Ok(RefreshWork::Empty { shards, provenance }) => {
                     tracing::info!("all indexed shards were removed; clearing the index");
                     self.retire_current_index();
+                    self.observations = Observations::default();
+                    self.external_stale.clear();
                     self.index_shards = Some(shards.clone());
                     self.update_provenance(provenance);
                     if let Some(cache) = &mut self.cache {
@@ -1272,36 +1454,25 @@ impl Server {
                     self.notify_index_stale();
                 }
                 Ok(RefreshWork::Sqlite(hit)) => {
-                    self.cache_epoch.fetch_add(1, Ordering::SeqCst);
-                    self.retire_current_index();
-                    self.reference_cursor_keys = RandomState::new();
-                    self.index_shards = Some(hit.shards.clone());
-                    if let Some(cache) = &mut self.cache {
-                        cache.shards = hit.shards.clone();
-                    }
-                    self.update_provenance(Some(hit.key.clone()));
-                    self.sqlite = Some(*hit);
-                    self.refresh_document_freshness();
                     self.cache_hit = false;
-                    self.shards_verified = true;
-                    self.definition_write_scheduled = true;
-                    self.refresh_intent = RefreshIntent::Idle;
+                    self.publish_generation(
+                        CompilerGeneration::Sqlite(hit),
+                        result.observations.unwrap_or_default(),
+                        true,
+                    );
                 }
                 Ok(RefreshWork::Loaded { index, shards, provenance }) => {
                     let swap_timer = crate::bench::start();
                     let definitions = index.definition_count();
                     let shard_count = index.shard_count();
                     tracing::info!(shards = shard_count, definitions, "index reloaded");
-                    self.replace_index(Arc::from(index));
-                    self.refresh_document_freshness();
-                    self.index_shards = Some(shards.clone());
-                    self.update_provenance(provenance);
-                    self.shards_verified = true;
-                    self.definition_write_scheduled = false;
-                    self.refresh_intent = RefreshIntent::Idle;
-                    if let Some(cache) = &mut self.cache {
-                        cache.shards = shards;
-                        self.cache_hit = false;
+                    self.cache_hit = false;
+                    self.publish_generation(
+                        CompilerGeneration::Memory(index, shards, provenance),
+                        result.observations.unwrap_or_default(),
+                        true,
+                    );
+                    if self.cache.is_some() {
                         self.write_cache_async();
                         self.schedule_definition_cache_write();
                     }
@@ -1459,6 +1630,45 @@ impl Server {
         self.send(response.into());
     }
 
+    #[cfg(feature = "native-semantic")]
+    fn native_answer(
+        &self,
+        params: &serde_json::Value,
+        operation: &str,
+    ) -> Result<Option<crate::semantic::Answer>, RequestError> {
+        let Some(source) = &self.source else { return Ok(None) };
+        if self.config.index.native.semantic_engine.as_deref() != Some("ristretto") {
+            return Ok(None);
+        }
+        let doc: lsp_types::TextDocumentPositionParams = serde_json::from_value(params.clone())?;
+        let Some((root, path)) = self.resolve_query(&doc.text_document.uri) else {
+            return Ok(None);
+        };
+        let snapshot =
+            source.semantic.lock().unwrap().clone().ok_or_else(|| self.index_not_ready())?;
+        let read = file_reader(&self.documents, root);
+        if snapshot
+            .files()
+            .iter()
+            .any(|file| read(&file.path().to_string_lossy()).as_deref() != Some(file.text.as_str()))
+        {
+            source.reconcile();
+            return Err(RequestError::new(
+                ErrorCode::ContentModified,
+                "Source changed, native analysis is pending".into(),
+            ));
+        }
+        Ok(crate::semantic::query(
+            &snapshot,
+            Path::new(root.as_str()),
+            &path,
+            doc.position,
+            self.encoding,
+            operation,
+            params["context"]["includeDeclaration"] == true,
+        ))
+    }
+
     fn position_view(
         &self,
         relative: &str,
@@ -1480,11 +1690,14 @@ impl Server {
     }
 
     fn has_index(&self) -> bool {
-        self.index.is_some() || self.sqlite.is_some()
+        self.index.is_some() || self.sqlite.is_some() || self.source.is_some()
     }
 
     fn recover_sqlite(&mut self) {
         self.sqlite = None;
+        self.observations = Observations::default();
+        self.external_stale.clear();
+        self.reference_cursor_keys = RandomState::new();
         self.definition_write_scheduled = false;
         self.shards_verified = false;
         self.refresh_intent = RefreshIntent::Retry;
@@ -1593,11 +1806,74 @@ impl Server {
             ));
         }
 
+        #[cfg(feature = "native-semantic")]
+        if matches!(
+            request.method.as_str(),
+            "textDocument/definition"
+                | "textDocument/hover"
+                | "textDocument/references"
+                | "jabar/references"
+        ) && self.index.is_none()
+            && self.sqlite.is_none()
+        {
+            let operation = match request.method.as_str() {
+                "textDocument/definition" => "definition",
+                "textDocument/hover" => "hover",
+                _ => "references",
+            };
+            if request.method == REFERENCES_REQUEST
+                && self.config.index.native.semantic_engine.as_deref() == Some("ristretto")
+            {
+                let mut params = request.params;
+                if !params.is_object() {
+                    return Err(RequestError::new(
+                        ErrorCode::InvalidParams,
+                        "expected an object".into(),
+                    ));
+                }
+                params["operation"] = serde_json::json!("references");
+                let mut result = self.extended(params)?;
+                if result["status"] == "cursor_expired" {
+                    return Err(RequestError::new(
+                        ErrorCode::ContentModified,
+                        "reference cursor expired".into(),
+                    ));
+                }
+                result["locations"] = result["results"].take();
+                return Ok(result);
+            }
+            if let Some(answer) = self.native_answer(&request.params, operation)? {
+                return Ok(answer.value);
+            }
+        }
         match request.method.as_str() {
             STATUS_REQUEST => Ok(serde_json::to_value(self.status())?),
-            lsp_types::request::WorkspaceSymbolRequest::METHOD => {
-                self.workspace_symbol(request.params)
+            "jabar/query" | "jabar/explain" => self.extended(request.params),
+            "jabar/symbols"
+            | "jabar/incomingCalls"
+            | "jabar/outgoingCalls"
+            | "jabar/implementations" => {
+                let mut params = request.params;
+                let operation = match request.method.as_str() {
+                    "jabar/symbols" => "symbol",
+                    "jabar/incomingCalls" => "callers",
+                    "jabar/outgoingCalls" => "callees",
+                    _ => "implementation",
+                };
+                if !params.is_object() {
+                    return Err(RequestError::new(
+                        ErrorCode::InvalidParams,
+                        "expected object".into(),
+                    ));
+                }
+                params["operation"] = serde_json::json!(operation);
+                self.extended(params)
             }
+            "jabar/coverage" => self.coverage_report(request.params),
+            "jabar/reindex" => self.reindex(request.params),
+            lsp_types::request::WorkspaceSymbolRequest::METHOD => self
+                .workspace_symbol(request.params, handlers::SEARCH_LIMIT)
+                .and_then(|result| Ok(serde_json::to_value(result.symbols)?)),
             lsp_types::request::GotoDefinition::METHOD => self.goto_definition(request.params),
             lsp_types::request::References::METHOD => self.find_references(request.params, false),
             REFERENCES_REQUEST => self.find_references(request.params, true),
@@ -1606,17 +1882,25 @@ impl Server {
                 self.goto_implementation(request.params)
             }
             lsp_types::request::DocumentSymbolRequest::METHOD => {
-                self.document_symbols(request.params)
+                self.document_symbols(request.params).map(|(value, _)| value)
             }
             lsp_types::request::CallHierarchyPrepare::METHOD => {
                 self.prepare_call_hierarchy(request.params)
             }
-            lsp_types::request::CallHierarchyIncomingCalls::METHOD => {
-                self.call_hierarchy(request.params, CallDirection::Incoming)
-            }
-            lsp_types::request::CallHierarchyOutgoingCalls::METHOD => {
-                self.call_hierarchy(request.params, CallDirection::Outgoing)
-            }
+            lsp_types::request::CallHierarchyIncomingCalls::METHOD => self
+                .call_hierarchy(
+                    request.params,
+                    CallDirection::Incoming,
+                    0..handlers::CALL_HIERARCHY_LIMIT,
+                )
+                .map(|(value, _)| value),
+            lsp_types::request::CallHierarchyOutgoingCalls::METHOD => self
+                .call_hierarchy(
+                    request.params,
+                    CallDirection::Outgoing,
+                    0..handlers::CALL_HIERARCHY_LIMIT,
+                )
+                .map(|(value, _)| value),
             // Refusing loudly matters: silently returning null would look to a
             // client like a successful empty answer.
             unknown => Err(RequestError::new(
@@ -1626,12 +1910,60 @@ impl Server {
         }
     }
 
+    fn reindex(&mut self, params: serde_json::Value) -> Result<serde_json::Value, RequestError> {
+        use serde_json::json;
+        if self.workspace_root.is_none() {
+            return Err(self.index_not_ready());
+        }
+        if self.startup_running || self.refresh_running || self.explicit_load_running {
+            return Err(RequestError::new(
+                ErrorCode::RequestFailed,
+                "another index operation is running".into(),
+            ));
+        }
+        if let Some(target) = params["target"].as_str() {
+            if self.config.index.mode == Mode::Native
+                || !target.starts_with("//")
+                || target.chars().any(char::is_whitespace)
+            {
+                return Err(RequestError::new(
+                    ErrorCode::InvalidParams,
+                    "expected a Bazel target in a compiler-enabled mode".into(),
+                ));
+            }
+            self.start_index(Some(target.to_owned()));
+            return Ok(json!({"scheduled":true,"target":target}));
+        }
+        if let Some(file) = params["file"].as_str() {
+            let root = self.workspace_root.as_ref().ok_or_else(|| self.index_not_ready())?;
+            if let Some(source) = &self.source {
+                source
+                    .prioritize(Path::new(root.as_str()), file)
+                    .map_err(|err| RequestError::new(ErrorCode::InvalidParams, err.to_string()))?;
+            } else if self.config.index.mode != Mode::Scip
+                && paths::workspace::relative(Path::new(file))
+                && file.ends_with(".java")
+            {
+                self.schedule_startup();
+            } else {
+                return Err(self.index_not_ready());
+            }
+            return Ok(json!({"scheduled":true,"file":file}));
+        }
+        if let Some(source) = &self.source {
+            source.reconcile();
+        }
+        if self.index_dir.is_some() {
+            self.schedule_index_refresh(true, true);
+        } else if self.source.is_none() {
+            self.schedule_startup();
+        } else {
+            self.discover_new_shards();
+        }
+        Ok(json!({"scheduled":true}))
+    }
+
     pub fn apply_config(&mut self, config: Config) {
-        self.build = self.workspace_root.clone().map(|root| {
-            BazelCli::new(root)
-                .with_program(config.bazel.clone().unwrap_or_else(|| "bazel".to_owned()))
-                .with_output_base(config.output_base.clone())
-        });
         self.config = config;
     }
 
@@ -1642,39 +1974,40 @@ impl Server {
     /// Gerrit for nothing.
     pub fn adopt_index(&mut self, dir: paths::Utf8PathBuf, index: SymbolIndex) {
         self.refresh_revision = self.refresh_revision.wrapping_add(1);
-        self.cache_epoch.fetch_add(1, Ordering::SeqCst);
         self.cache = None;
         self.cache_hit = false;
-        self.shards_verified = false;
-        self.index_shards = None;
-        self.refresh_intent = RefreshIntent::Retry;
-        self.provenance = self.workspace_root.as_ref().and_then(|root| {
+        let provenance = self.workspace_root.as_ref().and_then(|root| {
             CacheKey::new(Path::new(root.as_str()), Path::new(dir.as_str()), &self.config).ok()
         });
-        self.provenance_stale = false;
-        self.replace_index(Arc::new(index));
-        self.refresh_document_freshness();
+        self.publish_generation(
+            CompilerGeneration::Memory(Box::new(index), vec![], provenance),
+            Observations::default(),
+            false,
+        );
+        self.index_shards = None;
         self.start_watching(Some(dir.as_str()));
         self.index_dir = Some(dir);
     }
 
-    fn adopt_discovered(&mut self, discovered: Discovered, watcher: Result<FileWatcher, String>) {
-        self.refresh_revision = self.refresh_revision.wrapping_add(1);
+    fn adopt_discovered(
+        &mut self,
+        discovered: Discovered,
+        watcher: Result<FileWatcher, String>,
+        observations: Observations,
+    ) {
         self.cache = discovered.cache;
         self.cache_hit = discovered.cache_hit;
-        self.shards_verified = discovered.verified;
-        self.index_shards = Some(discovered.shards);
-        self.provenance = discovered.provenance;
-        self.provenance_stale = false;
-        self.refresh_intent =
-            if discovered.verified { RefreshIntent::Idle } else { RefreshIntent::Retry };
-        self.replace_index(Arc::new(discovered.index));
-        self.refresh_document_freshness();
-        match watcher {
-            Ok(watcher) => self.watcher = Some(watcher),
-            Err(err) => tracing::warn!(%err, "not watching for changes; reloads must be manual"),
-        }
         self.index_dir = Some(discovered.dir);
+        self.publish_generation(
+            CompilerGeneration::Memory(
+                Box::new(discovered.index),
+                discovered.shards,
+                discovered.provenance,
+            ),
+            observations,
+            discovered.verified,
+        );
+        self.install_watcher(watcher);
         if self.cache_hit {
             self.schedule_index_refresh(false, false);
         } else if self.cache.is_some() {
@@ -1732,12 +2065,43 @@ impl Server {
         });
     }
 
-    fn replace_index(&mut self, index: Arc<SymbolIndex>) {
-        self.sqlite = None;
+    fn install_watcher(&mut self, watcher: Result<FileWatcher, String>) {
+        self.watcher = watcher.map_err(|err| tracing::warn!(%err,"index watcher unavailable")).ok();
+    }
+
+    /// Install all generation-owned state together. A cache migration which
+    /// preserves the same generation deliberately bypasses this transition.
+    fn publish_generation(
+        &mut self,
+        generation: CompilerGeneration,
+        observations: Observations,
+        verified: bool,
+    ) {
+        self.retire_current_index();
+        self.cache_epoch.fetch_add(1, Ordering::SeqCst);
         self.reference_cursor_keys = RandomState::new();
-        if let Some(retired) = self.index.replace(index) {
-            self.retire_index(retired);
+        self.observations = observations;
+        self.external_stale.clear();
+        self.shards_verified = verified;
+        self.refresh_intent = if verified { RefreshIntent::Idle } else { RefreshIntent::Retry };
+        self.definition_write_scheduled = matches!(generation, CompilerGeneration::Sqlite(_));
+        let (shards, provenance) = match generation {
+            CompilerGeneration::Memory(index, shards, provenance) => {
+                self.index = Some(Arc::from(index));
+                (shards, provenance)
+            }
+            CompilerGeneration::Sqlite(hit) => {
+                let identity = (hit.shards.clone(), Some(hit.key.clone()));
+                self.sqlite = Some(*hit);
+                identity
+            }
+        };
+        self.update_provenance(provenance);
+        if let Some(cache) = &mut self.cache {
+            cache.shards = shards.clone();
         }
+        self.index_shards = Some(shards);
+        self.refresh_document_freshness();
     }
 
     fn retire_current_index(&mut self) {
@@ -1773,7 +2137,7 @@ impl Server {
             return;
         };
         let epoch = Arc::clone(&self.cache_epoch);
-        let ticket = epoch.fetch_add(1, Ordering::SeqCst).wrapping_add(1);
+        let ticket = epoch.load(Ordering::SeqCst);
         let job = CacheWriteJob { cache, index, epoch, ticket, queued: crate::bench::start() };
         let sender = self.cache_write_tx.clone();
         let receiver = self.cache_write_rx.clone();
@@ -1841,7 +2205,19 @@ impl Server {
                     ..Default::default()
                 },
             );
+            let observations = root
+                .as_ref()
+                .and_then(|root| {
+                    Observations::load(
+                        Path::new(root.as_str()),
+                        &loaded.shards,
+                        loaded.index.document_paths().map(str::to_owned),
+                    )
+                    .ok()
+                })
+                .unwrap_or_default();
             Ok(ExplicitGeneration {
+                observations,
                 path: path.into_utf8_path_buf(),
                 index: Box::new(loaded.index),
                 shards: loaded.shards,
@@ -1938,26 +2314,19 @@ impl Server {
 
         match result.result {
             Ok(generation) => {
-                let ExplicitGeneration { path, index, shards, provenance, watcher } = generation;
+                let ExplicitGeneration { path, index, shards, provenance, watcher, observations } =
+                    generation;
                 let shard_count = index.shard_count();
                 let definitions = index.definition_count();
-                self.replace_index(Arc::from(index));
-                self.refresh_document_freshness();
                 self.cache = None;
-                self.cache_epoch.fetch_add(1, Ordering::SeqCst);
                 self.cache_hit = false;
-                self.shards_verified = true;
-                self.index_shards = Some(shards);
-                self.update_provenance(provenance);
-                self.refresh_intent = RefreshIntent::Idle;
                 self.index_dir = Some(path.clone());
-                match watcher {
-                    Ok(watcher) => self.watcher = Some(watcher),
-                    Err(err) => {
-                        self.watcher = None;
-                        tracing::warn!(%err, "not watching for changes; reloads must be manual");
-                    }
-                }
+                self.publish_generation(
+                    CompilerGeneration::Memory(index, shards, provenance),
+                    observations,
+                    true,
+                );
+                self.install_watcher(watcher);
                 tracing::info!(shards = shard_count, definitions, path = %path, "index loaded");
                 let outcome = if definitions == 0 {
                     telemetry::Outcome::Empty { reason: telemetry::EmptyReason::NoMatch }
@@ -2027,87 +2396,6 @@ impl Server {
         }
     }
 
-    fn workspace_symbol(
-        &mut self,
-        params: serde_json::Value,
-    ) -> Result<serde_json::Value, RequestError> {
-        let params: lsp_types::WorkspaceSymbolParams = serde_json::from_value(params)
-            .map_err(|err| RequestError::new(ErrorCode::InvalidParams, err.to_string()))?;
-
-        let mut guard = self.telemetry.start(telemetry::Op::WorkspaceSymbol);
-        guard.at_revision(self.vfs.revision().as_u64());
-
-        // No index is not the same answer as no matches. Returning `[]` here
-        // would tell the client the symbol does not exist, which it cannot
-        // distinguish and would act on.
-        if !self.has_index() || self.workspace_root.is_none() {
-            guard.finish(handlers::index_unavailable_outcome());
-            return Err(self.index_not_ready());
-        }
-        let root = self.workspace_root.clone().expect("just checked");
-
-        // Parse every open file and every saved file known to be newer than the
-        // index, so a symbol written seconds ago is findable. This stays bounded
-        // by files edited during the session rather than the size of the repo.
-        let mut shadowed_set = FxHashSet::default();
-        let mut current_sources: Vec<(String, String)> = Vec::new();
-        for (path, document) in self.documents.iter() {
-            let Some(relative) = path
-                .as_real()
-                .and_then(|abs| abs.strip_prefix(&root))
-                .map(|path| path.as_str().to_owned())
-            else {
-                continue;
-            };
-            shadowed_set.insert(relative.clone());
-            current_sources.push((relative, document.text.clone()));
-        }
-        // Saved and closed files can still be newer than the index. Parse their
-        // disk contents rather than reviving stale indexed declarations.
-        for path in &self.stale_documents {
-            let Some((relative, abs)) = path.as_real().and_then(|abs| {
-                let relative = abs.strip_prefix(&root)?.as_str().to_owned();
-                Some((relative, abs))
-            }) else {
-                continue;
-            };
-            if shadowed_set.insert(relative.clone())
-                && let Ok(text) = std::fs::read_to_string(abs.as_str())
-            {
-                current_sources.push((relative, text));
-            }
-        }
-        let live: Vec<symbol_index::Definition> = current_sources
-            .iter()
-            .flat_map(|(path, text)| self.overlay.parse(path, text))
-            .collect();
-        let shadowed: Vec<String> = shadowed_set.into_iter().collect();
-
-        let disk = self
-            .sqlite
-            .as_ref()
-            .map(|h| h.index.search(&params.query, handlers::SEARCH_LIMIT, &shadowed))
-            .transpose()?;
-        let index =
-            disk.as_ref().map(|(i, _)| i).or(self.index.as_deref()).expect("active backend");
-        let read = file_reader(&self.documents, &root);
-        let mut results = handlers::workspace_symbol_with(
-            index,
-            &live,
-            &shadowed,
-            &params.query,
-            &root,
-            self.encoding,
-            read,
-        );
-
-        if let Some((view, total)) = disk {
-            results.total += total - view.definition_count();
-        }
-        guard.finish(results.outcome());
-        Ok(serde_json::to_value(results.symbols)?)
-    }
-
     fn goto_definition(
         &mut self,
         params: serde_json::Value,
@@ -2136,7 +2424,11 @@ impl Server {
         let index = &view;
 
         match handlers::goto_definition(index, &relative, position, root, self.encoding, &read) {
-            Some(found) => {
+            Some(mut found) => {
+                found.locations.retain(|location| self.current_location(&location.uri));
+                if found.locations.is_empty() {
+                    return Ok(serde_json::Value::Null);
+                }
                 tracing::debug!(symbol = %found.symbol, "resolved definition");
                 guard.finish(telemetry::Outcome::answered(found.locations.len()));
                 let response = if found.locations.len() == 1 {
@@ -2197,6 +2489,8 @@ impl Server {
             self.position_view(&relative, position, &read, symbol_index::disk::Query::References)?;
         let index = &view;
 
+        let mut stale = FxHashSet::default();
+        let mut checked = FxHashSet::default();
         let results = handlers::reference_page(
             index,
             &relative,
@@ -2209,6 +2503,27 @@ impl Server {
             root,
             self.encoding,
             &read,
+            |path| {
+                if checked.insert(path.to_owned())
+                    && (self.stale_documents.contains(&VfsPath::Real(root.join(path)))
+                        || self.observations.stale(Path::new(root.as_str()), path))
+                {
+                    stale.insert(path.to_owned());
+                }
+                !stale.contains(path)
+            },
+        );
+        let root = root.clone();
+        drop(read);
+        let suppressed = results.as_ref().map_or(0, |r| r.suppressed);
+        let mut changed_paths: Vec<_> = stale.iter().collect();
+        changed_paths.sort_unstable();
+        let changed = self.reference_cursor_keys.hash_one(changed_paths);
+        self.external_stale.retain(|path| !checked.contains(path));
+        self.external_stale.extend(
+            stale
+                .into_iter()
+                .filter(|p| !self.stale_documents.contains(&VfsPath::Real(root.join(p)))),
         );
         // Bind the ordinal to the exact query and resolved symbol. Use a
         // string for the fingerprint so JSON clients never round a u64.
@@ -2219,6 +2534,7 @@ impl Server {
                 doc.position.character,
                 include_declaration,
                 symbol,
+                changed,
                 ordinal,
             ));
             ReferenceCursor { ordinal, tag: format!("{tag:016x}") }
@@ -2248,6 +2564,8 @@ impl Server {
         let next_cursor = next.map(|ordinal| cursor_for(&symbol, ordinal));
         Ok(serde_json::json!({
             "symbol": symbol,
+            "staleResultsSuppressed": suppressed,
+            "status": if symbol.is_empty() {"unresolved"}else if total==0 && suppressed>0 {"stale"}else if total==0 {"no_match"}else{"resolved"},
             "returned": locations.len(),
             "total": total,
             "truncated": locations.len() < total,
@@ -2322,7 +2640,8 @@ impl Server {
 
         match handlers::goto_implementation(index, &relative, position, root, self.encoding, &read)
         {
-            Some(locations) if !locations.is_empty() => {
+            Some(mut locations) if !locations.is_empty() => {
+                locations.retain(|location| self.current_location(&location.uri));
                 guard.finish(telemetry::Outcome::answered(locations.len()));
                 Ok(serde_json::to_value(lsp_types::GotoDefinitionResponse::Array(locations))?)
             }
@@ -2338,7 +2657,7 @@ impl Server {
     fn document_symbols(
         &mut self,
         params: serde_json::Value,
-    ) -> Result<serde_json::Value, RequestError> {
+    ) -> Result<(serde_json::Value, bool), RequestError> {
         let params: lsp_types::DocumentSymbolParams = serde_json::from_value(params)
             .map_err(|err| RequestError::new(ErrorCode::InvalidParams, err.to_string()))?;
 
@@ -2363,11 +2682,16 @@ impl Server {
         let live_text = self.documents.get(&path).map(|doc| doc.text.clone());
         let live = if let Some(text) = live_text {
             Some(self.overlay.parse(&relative, &text))
-        } else if self.stale_documents.contains(&path) {
+        } else if self.stale_documents.contains(&path)
+            || self.observations.stale(Path::new(root.as_str()), &relative)
+            || (self.source.is_some()
+                && (!self.observations.contains(&relative)
+                    || (self.sqlite.is_none() && self.index.is_none())))
+        {
             // A saved, closed file remains newer than the index. Failure to
             // read it still shadows old declarations rather than reviving them.
             Some(
-                std::fs::read_to_string(root.join(&relative).as_str())
+                paths::workspace::source(Path::new(root.as_str()), &relative)
                     .map(|text| self.overlay.parse(&relative, &text))
                     .unwrap_or_default(),
             )
@@ -2375,6 +2699,7 @@ impl Server {
             None
         };
 
+        let source = live.is_some();
         let live = match (live, self.sqlite.as_ref()) {
             (None, Some(hit)) => Some(hit.index.outline(&relative)?),
             (live, _) => live,
@@ -2404,10 +2729,17 @@ impl Server {
         } else {
             guard.finish(telemetry::Outcome::answered(symbols.len()));
         }
-        Ok(serde_json::to_value(lsp_types::DocumentSymbolResponse::Nested(symbols))?)
+        Ok((serde_json::to_value(lsp_types::DocumentSymbolResponse::Nested(symbols))?, source))
     }
 
     /// Refuses a positional query when its coordinates refer to newer source.
+    fn current_location(&self, uri: &lsp_types::Url) -> bool {
+        self.resolve_query(uri).is_some_and(|(root, path)| {
+            !self.stale_documents.contains(&VfsPath::Real(root.join(&path)))
+                && !self.observations.stale(Path::new(root.as_str()), &path)
+        })
+    }
+
     fn require_current_document(
         &self,
         guard: &mut telemetry::InFlight<'_>,
@@ -2415,7 +2747,9 @@ impl Server {
         root: &AbsPathBuf,
     ) -> Result<(), RequestError> {
         let path = VfsPath::Real(root.join(relative));
-        if !self.stale_documents.contains(&path) {
+        if !self.stale_documents.contains(&path)
+            && !self.observations.stale(Path::new(root.as_str()), relative)
+        {
             return Ok(());
         }
 
@@ -2440,8 +2774,7 @@ impl Server {
             .iter()
             .filter_map(|(path, document)| {
                 let abs = path.as_real()?;
-                let matches_disk =
-                    std::fs::read_to_string(abs.as_str()).is_ok_and(|disk| disk == document.text);
+                let matches_disk = self.disk_source(abs).is_some_and(|disk| disk == document.text);
                 (!matches_disk).then(|| path.clone())
             })
             .collect();
@@ -2500,7 +2833,8 @@ impl Server {
         &mut self,
         params: serde_json::Value,
         direction: CallDirection,
-    ) -> Result<serde_json::Value, RequestError> {
+        page: std::ops::Range<usize>,
+    ) -> Result<(serde_json::Value, usize), RequestError> {
         // Both directions carry the same item; only the method name differs.
         #[derive(serde::Deserialize)]
         struct Params {
@@ -2516,6 +2850,9 @@ impl Server {
         let mut guard = self.telemetry.start(op);
         guard.at_revision(self.vfs.revision().as_u64());
 
+        if self.sqlite.is_none() && self.index.is_none() {
+            return Err(self.index_not_ready());
+        }
         let Some((root, relative)) = self.resolve_query(&params.item.uri) else {
             let err = self.refuse(&mut guard, &params.item.uri);
             return Err(err);
@@ -2530,44 +2867,60 @@ impl Server {
                 "the call hierarchy item did not come from `prepareCallHierarchy`".to_owned(),
             ));
         };
-        let view = self
-            .sqlite
-            .as_ref()
-            .map(|hit| {
-                hit.index.calls(
-                    &site.symbol,
-                    &site.path,
-                    site.range,
-                    matches!(direction, CallDirection::Incoming),
-                    handlers::CALL_HIERARCHY_LIMIT,
-                )
-            })
-            .transpose()?;
-        let index = view.as_ref().or(self.index.as_deref()).expect("active backend");
-        if site.path != relative
-            || index.definition_site(&site.symbol, &site.path, site.range).is_none()
-        {
-            guard.mark_failed(telemetry::Failure::BadRequest);
-            return Err(RequestError::new(
+        let invalid_site = || {
+            RequestError::new(
                 ErrorCode::InvalidParams,
-                "the call hierarchy declaration is not in the current index".to_owned(),
-            ));
+                "the call hierarchy declaration is not in the current index".into(),
+            )
+        };
+        if site.path != relative {
+            return Err(invalid_site());
         }
-
         let read = file_reader(&self.documents, root);
-        let value = match direction {
+        let mut include = |path: &str| {
+            !self.observations.stale(Path::new(root.as_str()), path)
+                && !self.stale_documents.contains(&VfsPath::Real(root.join(path)))
+        };
+        let (value, total) = match direction {
             CallDirection::Incoming => {
-                let calls = handlers::incoming_calls(index, &site, root, self.encoding, &read);
-                guard.finish(count_outcome(calls.len()));
-                serde_json::to_value(calls)?
+                let (groups, total) = if let Some(hit) = &self.sqlite {
+                    hit.index
+                        .incoming_page(&site.symbol, &site.path, site.range, page, &mut include)?
+                        .ok_or_else(invalid_site)?
+                } else {
+                    let index = self.index.as_deref().expect("active backend");
+                    index
+                        .definition_site(&site.symbol, &site.path, site.range)
+                        .ok_or_else(invalid_site)?;
+                    index.incoming_page(&site.symbol, page, &mut include)
+                };
+                let calls = handlers::format_callers(groups, root, self.encoding, &read);
+                (serde_json::to_value(calls)?, total)
             }
             CallDirection::Outgoing => {
-                let calls = handlers::outgoing_calls(index, &site, root, self.encoding, &read);
-                guard.finish(count_outcome(calls.len()));
-                serde_json::to_value(calls)?
+                let view = self
+                    .sqlite
+                    .as_ref()
+                    .map(|hit| hit.index.outgoing_view(&site.symbol, &site.path, site.range))
+                    .transpose()?;
+                let index = view.as_ref().or(self.index.as_deref()).expect("active backend");
+                index
+                    .definition_site(&site.symbol, &site.path, site.range)
+                    .ok_or_else(invalid_site)?;
+                let (calls, total) = handlers::callees_page(
+                    index,
+                    &site,
+                    root,
+                    self.encoding,
+                    &read,
+                    page,
+                    &mut include,
+                );
+                (serde_json::to_value(calls)?, total)
             }
         };
-        Ok(value)
+        guard.finish(count_outcome(value.as_array().map_or(0, Vec::len)));
+        Ok((value, total))
     }
 
     /// The workspace root and relative path for a query with an active index.
@@ -2583,7 +2936,7 @@ impl Server {
         let path = uri::vfs_path(uri).ok()?;
         let abs = path.as_real()?.clone();
         let relative = abs.strip_prefix(root)?.as_str().to_owned();
-        Some((root, relative))
+        paths::workspace::relative(Path::new(&relative)).then_some((root, relative))
     }
 
     /// Records the refusal and builds the error the client sees.
@@ -2702,13 +3055,19 @@ impl Server {
         }
     }
 
+    fn disk_source(&self, abs: &AbsPath) -> Option<String> {
+        let root = self.workspace_root.as_ref()?;
+        let relative = abs.strip_prefix(root)?;
+        paths::workspace::source(Path::new(root.as_str()), relative.as_str())
+    }
+
     fn did_open(&mut self, params: lsp_types::DidOpenTextDocumentParams) {
         let doc = params.text_document;
         let Some(path) = self.resolve(&doc.uri) else { return };
 
         let differs_from_disk = path
             .as_real()
-            .and_then(|abs| std::fs::read_to_string(abs.as_str()).ok())
+            .and_then(|abs| self.disk_source(abs))
             .is_none_or(|disk| disk != doc.text);
         if differs_from_disk {
             self.stale_documents.insert(path.clone());
@@ -2761,7 +3120,7 @@ impl Server {
         }
         // The client's copy is gone, so disk is authoritative again. Leaving the
         // in-memory text in the VFS would keep serving edits the user discarded.
-        let on_disk = path.as_real().and_then(|abs| std::fs::read(abs.as_str()).ok());
+        let on_disk = path.as_real().and_then(|abs| self.disk_source(abs)).map(String::into_bytes);
         self.record_vfs_contents(path, on_disk);
         // Logged at the same level as `opened`, because without it the open
         // count appears to fall between two consecutive opens.
@@ -2797,16 +3156,34 @@ impl Server {
     fn status(&self) -> Status {
         Status {
             workspace_root: self.workspace_root.as_ref().map(|r| r.as_str().to_owned()),
-            build_graph_available: self.build.is_some(),
+            build_graph_available: false,
             position_encoding: match self.encoding {
                 PositionEncoding::Utf8 => "utf-8",
                 PositionEncoding::Utf16 => "utf-16",
             },
             index_loaded: self.has_index(),
+            mode: self.config.index.mode,
+            build_coverage: self.coverage.clone(),
+            native: self.source.as_ref().map(SourceIndex::progress),
+            semantic_engine: if cfg!(feature = "native-semantic")
+                && self.config.index.native.semantic_engine.as_deref() == Some("ristretto")
+                && self.source.is_some()
+            {
+                Some("ristretto")
+            } else {
+                None
+            },
+            source_freshness: if self.external_stale.is_empty() && self.stale_documents.is_empty() {
+                crate::analysis::Freshness::Unknown
+            } else {
+                crate::analysis::Freshness::Stale
+            },
             index_backend: if self.sqlite.is_some() {
                 "sqlite"
             } else if self.index.is_some() {
                 "memory"
+            } else if self.source.is_some() {
+                "native"
             } else {
                 "none"
             },
@@ -2839,7 +3216,7 @@ impl Server {
                 .or_else(|| self.sqlite.as_ref().map(|h| h.index.definition_count()))
                 .unwrap_or(0),
             open_documents: self.documents.len(),
-            stale_documents: self.stale_documents.len(),
+            stale_documents: self.stale_documents.len() + self.external_stale.len(),
             vfs_files: self.vfs.len(),
             vfs_revision: self.vfs.revision().as_u64(),
             pending_changes: self.vfs.has_pending_changes(),
@@ -2880,6 +3257,11 @@ pub struct Status {
     pub build_graph_available: bool,
     pub position_encoding: &'static str,
     pub index_loaded: bool,
+    pub mode: Mode,
+    pub build_coverage: Option<build_model::BuildCoverage>,
+    pub native: Option<crate::source::Progress>,
+    pub semantic_engine: Option<&'static str>,
+    pub source_freshness: crate::analysis::Freshness,
     pub index_backend: &'static str,
     /// Legacy availability flag for the verified SQLite generation.
     pub definition_index_loaded: bool,
@@ -2977,6 +3359,9 @@ mod startup_cache_tests {
         ));
         assert!(client.receiver.try_recv().is_err());
         server.on_startup_result(StartupResult {
+            coverage: None,
+            observations: Observations::default(),
+            source: None,
             revision: 7,
             outcome: StartupOutcome::Sqlite { hit: Box::new(hit), watcher: Err("fixture".into()) },
         });
@@ -3096,6 +3481,7 @@ mod startup_cache_tests {
             .schedule_explicit_load(RequestId::from(1), move || {
                 release_rx.recv().unwrap();
                 Ok(ExplicitGeneration {
+                    observations: Observations::default(),
                     path,
                     index: Box::new(test_index()),
                     shards: Vec::new(),
@@ -3127,7 +3513,7 @@ mod startup_cache_tests {
         let path = paths::Utf8PathBuf::from_path_buf(temp.path().to_path_buf()).unwrap();
         let (release_tx, release_rx) = crossbeam_channel::bounded(0);
         let mut server = server();
-        server.schedule_startup_work(move || {
+        server.schedule_startup_work(vec![], move || {
             release_rx.recv().unwrap();
             Ok(StartupOutcome::Loaded {
                 discovered: Box::new(Discovered {
@@ -3168,7 +3554,7 @@ mod startup_cache_tests {
             let (release_tx, release_rx) = crossbeam_channel::bounded(0);
             let mut server = server_at(temp.path());
 
-            server.schedule_startup_work(move || {
+            server.schedule_startup_work(vec![], move || {
                 release_rx.recv().unwrap();
                 Ok(StartupOutcome::Loaded {
                     discovered: Box::new(Discovered {
@@ -3275,7 +3661,7 @@ mod startup_cache_tests {
     #[test]
     fn failed_and_superseded_startup_results_do_not_publish() {
         let mut server = server();
-        server.schedule_startup_work(|| Err("aspect failed".to_owned()));
+        server.schedule_startup_work(vec![], || Err("aspect failed".to_owned()));
         let failed = server.startup_rx.recv_timeout(Duration::from_secs(2)).unwrap();
         server.on_startup_result(failed);
         assert_eq!(server.status().startup_state, "failed");
@@ -3283,7 +3669,7 @@ mod startup_cache_tests {
 
         let temp = tempfile::tempdir().unwrap();
         let path = paths::Utf8PathBuf::from_path_buf(temp.path().to_path_buf()).unwrap();
-        server.schedule_startup_work(move || {
+        server.schedule_startup_work(vec![], move || {
             Ok(StartupOutcome::Loaded {
                 discovered: Box::new(Discovered {
                     dir: path,
@@ -3308,7 +3694,7 @@ mod startup_cache_tests {
     #[test]
     fn a_startup_worker_panic_becomes_a_reported_failure() {
         let mut server = server();
-        server.schedule_startup_work(|| panic!("injected startup panic"));
+        server.schedule_startup_work(vec![], || panic!("injected startup panic"));
         let result = server.startup_rx.recv_timeout(Duration::from_secs(2)).unwrap();
         server.on_startup_result(result);
 
@@ -3321,7 +3707,7 @@ mod startup_cache_tests {
     fn shutdown_cancels_startup_without_waiting_for_worker() {
         let (release_tx, release_rx) = crossbeam_channel::bounded(0);
         let mut server = server();
-        server.schedule_startup_work(move || {
+        server.schedule_startup_work(vec![], move || {
             release_rx.recv().unwrap();
             Ok(StartupOutcome::NoIndex)
         });
@@ -3438,6 +3824,7 @@ mod startup_cache_tests {
     fn a_refresh_can_restore_an_index_after_invalidation() {
         let mut server = server();
         server.on_refresh_result(RefreshResult {
+            observations: None,
             revision: 0,
             result: Ok(RefreshWork::Loaded {
                 index: Box::new(test_index()),
@@ -3453,6 +3840,7 @@ mod startup_cache_tests {
         let mut server = server();
         server.index = Some(Arc::new(test_index()));
         server.on_refresh_result(RefreshResult {
+            observations: None,
             revision: 0,
             result: Ok(RefreshWork::Empty { shards: Vec::new(), provenance: None }),
         });
@@ -3594,8 +3982,8 @@ mod startup_cache_tests {
                 }
             })
         };
-        assert_stale(server.call_hierarchy(item(), CallDirection::Incoming).unwrap_err());
-        assert_stale(server.call_hierarchy(item(), CallDirection::Outgoing).unwrap_err());
+        assert_stale(server.call_hierarchy(item(), CallDirection::Incoming, 0..100).unwrap_err());
+        assert_stale(server.call_hierarchy(item(), CallDirection::Outgoing, 0..100).unwrap_err());
     }
 
     #[test]
@@ -3665,6 +4053,7 @@ mod startup_cache_tests {
         // notification. Its completion must launch the queued worker even
         // though workspace invalidation already cleared the index.
         server.on_refresh_result(RefreshResult {
+            observations: None,
             revision: 1,
             result: Ok(RefreshWork::Unchanged { provenance: None }),
         });
@@ -3713,11 +4102,14 @@ fn file_reader<'a>(
     root: &'a AbsPathBuf,
 ) -> impl Fn(&str) -> Option<String> + 'a {
     move |relative: &str| {
+        if !paths::workspace::relative(Path::new(relative)) {
+            return None;
+        }
         let abs = root.join(relative);
         documents
             .get(&VfsPath::Real(abs.clone()))
             .map(|doc| doc.text.clone())
-            .or_else(|| std::fs::read_to_string(abs.as_str()).ok())
+            .or_else(|| paths::workspace::source(Path::new(root.as_str()), relative))
     }
 }
 

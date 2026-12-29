@@ -13,7 +13,10 @@ use symbol_index::{SymbolIndex, SymbolKind};
 
 /// The fixture index, or `None` when the environment cannot produce one.
 fn index() -> Option<SymbolIndex> {
-    let dir = std::env::var_os("JABAR_SCIP_DIR")?;
+    let Some(dir) = std::env::var_os("JABAR_SCIP_DIR") else {
+        eprintln!("SKIP: set JABAR_SCIP_DIR to generated megarepo shards");
+        return None;
+    };
     let index = SymbolIndex::from_dir(std::path::Path::new(&dir))
         .unwrap_or_else(|e| panic!("JABAR_SCIP_DIR is set but unreadable: {e}"));
     assert!(!index.is_empty(), "JABAR_SCIP_DIR contained no usable shards");
@@ -149,17 +152,13 @@ fn the_generated_source_is_indexed() {
 #[test]
 fn jdk_symbols_resolve_without_a_jimage_reader() {
     let Some(index) = index() else { return };
-    // `java.util.Optional` is used by `PolicyRegistry`.
-    let optional =
-        index.search("Optional").into_iter().find(|d| d.symbol.contains("java/util/Optional"));
-    // The JDK is referenced, not defined, by this workspace — so it appears in
-    // references even when no shard defines it.
-    let referenced =
-        index.references("semanticdb maven jdk 26 java/util/Optional#").is_empty().not_then(|| ());
-    assert!(
-        optional.is_some() || referenced.is_some(),
-        "JDK symbols should be reachable, as definitions or references"
-    );
+    let path = "java/com/acme/policy/PolicyRegistry.java";
+    let source =
+        include_str!("../../../fixtures/megarepo/java/com/acme/policy/PolicyRegistry.java");
+    let (line, col) = cursor_in(source, "public Optional<", "Optional");
+    let symbol = index.symbol_at(path, line, col).expect("JDK type at the return type");
+    assert!(symbol.ends_with("java/util/Optional#"), "resolved to {symbol}");
+    assert!(!index.references(symbol).is_empty());
 }
 
 /// Every range must be usable. A column past the end of its line, or a start
@@ -185,19 +184,28 @@ fn all_ranges_are_well_formed() {
 /// `JABAR_FIXTURE_DIR` is optional: the position tests skip without it, since
 /// they need to locate an identifier in the file to know where to put a cursor.
 fn fixture_dir() -> Option<std::path::PathBuf> {
-    std::env::var_os("JABAR_FIXTURE_DIR").map(std::path::PathBuf::from)
+    let dir = std::env::var_os("JABAR_FIXTURE_DIR").map(std::path::PathBuf::from);
+    if dir.is_none() {
+        eprintln!("SKIP: set JABAR_FIXTURE_DIR to the megarepo source root");
+    }
+    dir
 }
 
 /// Finds `(line, utf16_col)` of `needle` on the first line containing `marker`.
 fn cursor_on(relative: &str, marker: &str, needle: &str) -> Option<(u32, u32)> {
-    let text = std::fs::read_to_string(fixture_dir()?.join(relative)).ok()?;
-    let (line_no, line) = text.lines().enumerate().find(|(_, l)| l.contains(marker))?;
-    let byte_col = line.find(needle)?;
+    let text = std::fs::read_to_string(fixture_dir()?.join(relative)).expect("fixture source");
+    Some(cursor_in(&text, marker, needle))
+}
+
+fn cursor_in(text: &str, marker: &str, needle: &str) -> (u32, u32) {
+    let (line_no, line) =
+        text.lines().enumerate().find(|(_, l)| l.contains(marker)).expect("fixture marker");
+    let byte_col = line.find(needle).expect("fixture identifier");
     // The index stores UTF-16 columns, so count code units, not bytes.
     let utf16_col = line[..byte_col].encode_utf16().count();
     // Land inside the identifier rather than on its first character, so the
     // test also proves the range is treated as a span.
-    Some((line_no as u32, (utf16_col + needle.len().min(2)) as u32))
+    (line_no as u32, (utf16_col + needle.len().min(2)) as u32)
 }
 
 /// The lookup behind `goToDefinition`: a cursor resolves to a symbol.
@@ -341,15 +349,4 @@ fn a_method_body_yields_what_it_calls() {
     // Per EXPECTATIONS.md this crosses three target boundaries.
     assert!(called.contains(&"nextDelay".to_owned()), "called: {called:?}");
     assert!(called.contains(&"shouldRetry".to_owned()), "called: {called:?}");
-}
-
-/// A helper the JDK test wants and `Option` does not have.
-trait NotThen {
-    fn not_then<T>(self, f: impl FnOnce() -> T) -> Option<T>;
-}
-
-impl NotThen for bool {
-    fn not_then<T>(self, f: impl FnOnce() -> T) -> Option<T> {
-        (!self).then(f)
-    }
 }

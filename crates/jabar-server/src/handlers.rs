@@ -52,6 +52,8 @@ pub const SEARCH_LIMIT: usize = 50;
 /// A search result, with the total before truncation.
 pub struct SearchResults {
     pub symbols: Vec<SymbolInformation>,
+    /// The leading entries are from live or native source declarations.
+    pub source_count: usize,
     /// How many matched, which may exceed `symbols.len()`.
     pub total: usize,
 }
@@ -98,6 +100,29 @@ pub fn workspace_symbol_with(
     client_encoding: ClientEncoding,
     read_file: impl Fn(&str) -> Option<String>,
 ) -> SearchResults {
+    search_page(
+        index,
+        live,
+        shadowed_paths,
+        query,
+        workspace_root,
+        client_encoding,
+        read_file,
+        SEARCH_LIMIT,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn search_page(
+    index: &SymbolIndex,
+    live: &[Definition],
+    shadowed_paths: &[String],
+    query: &str,
+    workspace_root: &paths::AbsPath,
+    client_encoding: ClientEncoding,
+    read_file: impl Fn(&str) -> Option<String>,
+    limit: usize,
+) -> SearchResults {
     let cache = SourceCache::new(&read_file);
     let needle = query.to_lowercase();
     let live_matches: Vec<&Definition> = live
@@ -108,7 +133,7 @@ pub fn workspace_symbol_with(
     // Files the overlay covers are represented entirely by it, so an indexed
     // symbol for such a file is a stale duplicate rather than an extra result.
     let shadowed: FxHashSet<&str> = shadowed_paths.iter().map(String::as_str).collect();
-    let indexed_limit = SEARCH_LIMIT.saturating_sub(live_matches.len());
+    let indexed_limit = limit.saturating_sub(live_matches.len());
     let (indexed, indexed_total) =
         index.search_limited(query, indexed_limit, |def| !shadowed.contains(def.path.as_str()));
 
@@ -116,14 +141,12 @@ pub fn workspace_symbol_with(
     // asking about.
     let total = live_matches.len() + indexed_total;
 
-    let symbols = live_matches
-        .into_iter()
-        .chain(indexed)
-        .take(SEARCH_LIMIT)
-        .filter_map(|def| to_symbol_information(def, workspace_root, client_encoding, &cache))
-        .collect();
-
-    SearchResults { symbols, total }
+    let convert =
+        |def: &Definition| to_symbol_information(def, workspace_root, client_encoding, &cache);
+    let mut symbols: Vec<_> = live_matches.into_iter().take(limit).filter_map(convert).collect();
+    let source_count = symbols.len();
+    symbols.extend(indexed.into_iter().take(limit - source_count).filter_map(convert));
+    SearchResults { symbols, total, source_count }
 }
 
 fn to_symbol_information(
@@ -132,6 +155,9 @@ fn to_symbol_information(
     client_encoding: ClientEncoding,
     cache: &SourceCache<'_>,
 ) -> Option<SymbolInformation> {
+    if !paths::workspace::relative(std::path::Path::new(&def.path)) {
+        return None;
+    }
     let abs = workspace_root.join(&def.path);
     let uri = Url::from_file_path(abs.as_str()).ok()?;
     let range = convert_range(def, client_encoding, cache);
@@ -317,6 +343,7 @@ pub fn find_references(
         workspace_root,
         client_encoding,
         read_file,
+        |_| true,
     )
 }
 
@@ -326,6 +353,7 @@ pub(crate) struct ReferencePage {
     pub after: Option<usize>,
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn reference_page(
     index: &SymbolIndex,
     relative_path: &str,
@@ -334,13 +362,14 @@ pub(crate) fn reference_page(
     workspace_root: &paths::AbsPath,
     client_encoding: ClientEncoding,
     read_file: &impl Fn(&str) -> Option<String>,
+    mut include: impl FnMut(&str) -> bool,
 ) -> Option<ReferenceResults> {
     let cache = SourceCache::new(read_file);
     let symbol = symbol_under_cursor(index, relative_path, position, client_encoding, &cache)?;
     let declarations =
         if page.include_declaration { index.definition_sites(&symbol) } else { Vec::new() };
     let references = index.references(&symbol);
-    let total = declarations.len() + references.len();
+    let population = declarations.len() + references.len();
     let here_dir = parent_dir(relative_path);
     // The ordinal breaks ties exactly as the previous stable sort did. It is
     // meaningful only within one immutable index and one declaration policy.
@@ -367,9 +396,14 @@ pub(crate) fn reference_page(
 
     // Discard the worse half each time the buffer fills. Linear selection
     // keeps the scan O(n) even on late pages, with only O(limit) ranked rows.
-    let mut best = Vec::with_capacity(total.min(2 * page.limit));
+    let mut best = Vec::with_capacity(population.min(2 * page.limit));
+    let mut total = 0;
     let mut remaining = 0;
     for hit in candidates {
+        if !include(hit.0.1) {
+            continue;
+        }
+        total += 1;
         if boundary.is_some_and(|rank| hit.0 <= rank) {
             continue;
         }
@@ -395,10 +429,11 @@ pub(crate) fn reference_page(
         })
         .collect();
 
-    Some(ReferenceResults { symbol, locations, total, next })
+    Some(ReferenceResults { symbol, locations, total, next, suppressed: population - total })
 }
 
 pub struct ReferenceResults {
+    pub suppressed: usize,
     pub symbol: String,
     pub locations: Vec<Location>,
     /// How many exist, which may exceed `locations.len()`.
@@ -446,6 +481,9 @@ fn to_location(
     client_encoding: ClientEncoding,
     cache: &SourceCache<'_>,
 ) -> Option<Location> {
+    if !paths::workspace::relative(std::path::Path::new(relative_path)) {
+        return None;
+    }
     let abs = workspace_root.join(relative_path);
     let uri = Url::from_file_path(abs.as_str()).ok()?;
     Some(Location {
@@ -687,46 +725,50 @@ pub fn incoming_calls(
     client_encoding: ClientEncoding,
     read_file: &impl Fn(&str) -> Option<String>,
 ) -> Vec<lsp_types::CallHierarchyIncomingCall> {
-    let Some(target) = index.definition_site(&site.symbol, &site.path, site.range) else {
-        return Vec::new();
-    };
-    let cache = SourceCache::new(read_file);
-    // One entry per caller, carrying every site it calls from -- which is what
-    // `from_ranges` is for, and why a caller appearing twice is one result.
-    let mut callers: Vec<(&Definition, Vec<symbol_index::Reference<'_>>)> = Vec::new();
-    let mut caller_ids: FxHashMap<(&str, &str, symbol_index::Range), usize> = FxHashMap::default();
+    callers_page(
+        index,
+        site,
+        workspace_root,
+        client_encoding,
+        read_file,
+        0..CALL_HIERARCHY_LIMIT,
+        |_| true,
+    )
+    .0
+}
 
-    for reference in index.references(&target.symbol) {
-        let Some(caller) = index.enclosing_callable(reference.path, reference.range) else {
-            continue;
-        };
-        let key = (caller.symbol.as_str(), caller.path.as_str(), caller.range);
-        match caller_ids.get(&key).copied() {
-            Some(index) => callers[index].1.push(reference),
-            None => {
-                if callers.len() == CALL_HIERARCHY_LIMIT {
-                    continue;
-                }
-                caller_ids.insert(key, callers.len());
-                callers.push((caller, vec![reference]));
-            }
-        }
+pub(crate) fn callers_page(
+    index: &SymbolIndex,
+    site: &CallItemSite,
+    workspace_root: &paths::AbsPath,
+    client_encoding: ClientEncoding,
+    read_file: &impl Fn(&str) -> Option<String>,
+    page: std::ops::Range<usize>,
+    include: impl FnMut(&str) -> bool,
+) -> (Vec<lsp_types::CallHierarchyIncomingCall>, usize) {
+    if index.definition_site(&site.symbol, &site.path, site.range).is_none() {
+        return (Vec::new(), 0);
     }
+    let (groups, total) = index.incoming_page(&site.symbol, page, include);
+    (format_callers(groups, workspace_root, client_encoding, read_file), total)
+}
 
-    callers
+pub(crate) fn format_callers(
+    groups: Vec<symbol_index::Caller>,
+    workspace_root: &paths::AbsPath,
+    client_encoding: ClientEncoding,
+    read_file: &impl Fn(&str) -> Option<String>,
+) -> Vec<lsp_types::CallHierarchyIncomingCall> {
+    let cache = SourceCache::new(read_file);
+    groups
         .into_iter()
-        .filter_map(|(def, references)| {
-            let from = to_call_item(def, workspace_root, client_encoding, &cache)?;
-            let from_ranges = references
+        .filter_map(|caller| {
+            let from = to_call_item(&caller.definition, workspace_root, client_encoding, &cache)?;
+            let from_ranges = caller
+                .sites
                 .into_iter()
-                .map(|reference| {
-                    convert_span(
-                        reference.path,
-                        reference.range,
-                        reference.encoding,
-                        client_encoding,
-                        &cache,
-                    )
+                .map(|(range, encoding)| {
+                    convert_span(&caller.definition.path, range, encoding, client_encoding, &cache)
                 })
                 .collect();
             Some(lsp_types::CallHierarchyIncomingCall { from, from_ranges })
@@ -742,23 +784,53 @@ pub fn outgoing_calls(
     client_encoding: ClientEncoding,
     read_file: &impl Fn(&str) -> Option<String>,
 ) -> Vec<lsp_types::CallHierarchyOutgoingCall> {
+    callees_page(
+        index,
+        site,
+        workspace_root,
+        client_encoding,
+        read_file,
+        0..CALL_HIERARCHY_LIMIT,
+        |_| true,
+    )
+    .0
+}
+
+pub(crate) fn callees_page(
+    index: &SymbolIndex,
+    site: &CallItemSite,
+    workspace_root: &paths::AbsPath,
+    client_encoding: ClientEncoding,
+    read_file: &impl Fn(&str) -> Option<String>,
+    page: std::ops::Range<usize>,
+    mut include: impl FnMut(&str) -> bool,
+) -> (Vec<lsp_types::CallHierarchyOutgoingCall>, usize) {
     let cache = SourceCache::new(read_file);
     let Some(def) = index.definition_site(&site.symbol, &site.path, site.range) else {
-        return Vec::new();
+        return (Vec::new(), 0);
     };
     // Without a declaration span there is no body to look inside.
     if def.enclosing.is_none() {
-        return Vec::new();
+        return (Vec::new(), 0);
     }
 
-    index
+    let mut total = 0;
+    let values = index
         .references_within_callable_site(def)
         .into_iter()
         .filter_map(|(referenced, at)| {
             let callee = index.definition(referenced)?;
+            if !include(&callee.path) {
+                return None;
+            }
             // A body mentions types and fields as well as calls. Only callables
             // belong in a call hierarchy.
             if !matches!(callee.kind, SymbolKind::Method | SymbolKind::Constructor) {
+                return None;
+            }
+            let ordinal = total;
+            total += 1;
+            if !page.contains(&ordinal) {
                 return None;
             }
             Some(lsp_types::CallHierarchyOutgoingCall {
@@ -773,8 +845,8 @@ pub fn outgoing_calls(
                 )],
             })
         })
-        .take(CALL_HIERARCHY_LIMIT)
-        .collect()
+        .collect();
+    (values, total)
 }
 
 /// How many callers or callees one response carries.
@@ -801,6 +873,9 @@ fn to_call_item(
     client_encoding: ClientEncoding,
     cache: &SourceCache<'_>,
 ) -> Option<lsp_types::CallHierarchyItem> {
+    if !paths::workspace::relative(std::path::Path::new(&def.path)) {
+        return None;
+    }
     let abs = workspace_root.join(&def.path);
     let uri = lsp_types::Url::from_file_path(abs.as_str()).ok()?;
     let selection_range = convert_span(&def.path, def.range, def.encoding, client_encoding, cache);

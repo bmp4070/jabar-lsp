@@ -8,6 +8,8 @@
 pub mod aquery;
 mod aspect;
 mod bazel;
+mod coverage;
+pub use coverage::BuildCoverage;
 mod label;
 
 pub use crate::aquery::{CompileInfo, ParseError, parse_javac_actions};

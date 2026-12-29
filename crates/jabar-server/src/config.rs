@@ -7,7 +7,25 @@
 //! never see working.
 
 use paths::Utf8PathBuf;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum Mode {
+    #[default]
+    Auto,
+    Native,
+    Scip,
+    Hybrid,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct NativeConfig {
+    pub include: Vec<String>,
+    pub exclude: Vec<String>,
+    pub semantic_engine: Option<String>,
+}
 
 /// Client-supplied settings.
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -36,6 +54,8 @@ pub struct Config {
 #[derive(Clone, Debug, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct IndexConfig {
+    pub mode: Mode,
+    pub native: NativeConfig,
     /// Run the aspect at startup when no index is found.
     ///
     /// Off by default. Indexing runs a Bazel build, which can take minutes and
@@ -57,7 +77,13 @@ pub struct IndexConfig {
 
 impl Default for IndexConfig {
     fn default() -> IndexConfig {
-        IndexConfig { auto: false, targets: vec!["//...".to_owned()], scip_java: None }
+        IndexConfig {
+            mode: Mode::Auto,
+            native: NativeConfig::default(),
+            auto: false,
+            targets: vec!["//...".to_owned()],
+            scip_java: None,
+        }
     }
 }
 

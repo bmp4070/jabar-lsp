@@ -18,16 +18,21 @@ pub(crate) mod shared;
 
 const HELP: &str = "jabar [--root DIR] COMMAND
   --shared                      Connect a stdio LSP client to the workspace daemon
-  start [OPTIONS.json]          Start a background server for DIR
+  start [OPTIONS.json] [--mode MODE]          Start a background server for DIR
   serve [OPTIONS.json]          Run the same server in the foreground
-  status | stop                 Inspect readiness or stop the workspace server
+  status | coverage | stop      Inspect readiness, coverage or stop the server
+  reindex [--file PATH | --target LABEL]  Schedule a source scan or Bazel build
+  explain COMMAND ...           Return the extended navigation response
   symbol QUERY                  Search indexed workspace symbols
   outline FILE                  List declarations
   definition | hover | callers | callees FILE LINE COLUMN
   implementation FILE LINE COLUMN [--limit N] [--offset N]
   references FILE LINE COLUMN [--limit N] [--cursor JSON] [--include-declaration]
 
-Navigation starts a daemon automatically at the nearest Bazel root.
+Modes are auto, native, scip and hybrid. Navigation starts a workspace daemon.
+Use --extended for evidence and coverage, --limit N and --cursor TOKEN for
+pages, or --all to collect every page. Strict flags are --require-fresh,
+--require-semantic, --require-compiler and --require-complete.
 JABAR_OPTIONS selects an initialization JSON file. JABAR_TIMEOUT_SECS defaults
 to 600 and JABAR_IDLE_SECS to 1800 (0 disables idle shutdown).
 FILE is workspace-relative, absolute or a file URI. Positions use zero-based
@@ -53,8 +58,19 @@ pub fn run() -> Result<()> {
     let pipe = pipe_path(&root)?;
     match command.as_str() {
         "serve" | "start" => {
-            ensure!(rest.len() <= 1, "{HELP}");
-            let options = options(rest.first().map(Path::new))?;
+            let (files, mode) = match rest {
+                [files @ .., flag, mode] if flag == "--mode" => (files, Some(mode)),
+                _ => (rest, None),
+            };
+            ensure!(files.len() <= 1, "{HELP}");
+            let mut options = options(files.first().map(Path::new))?;
+            if let Some(mode) = mode {
+                ensure!(
+                    matches!(mode.as_str(), "auto" | "scip" | "native" | "hybrid"),
+                    "invalid indexing mode"
+                );
+                options["index"]["mode"] = json!(mode);
+            }
             if command == "start" {
                 println!("{}", start(&root, &pipe, &options)?);
                 return Ok(());
@@ -65,8 +81,14 @@ pub fn run() -> Result<()> {
             println!("{}", exchange(&root, &pipe, &json!(args), None)?);
             Ok(())
         }
-        "symbol" if rest.len() == 1 => navigate(&root, &pipe, args),
-        "outline" if rest.len() == 1 => navigate(&root, &pipe, args),
+        "coverage" => navigate(&root, &pipe, args),
+        "explain" if rest.len() >= 2 => navigate(&root, &pipe, args),
+        "reindex" if rest.is_empty() => navigate(&root, &pipe, args),
+        "reindex" if rest.len() == 2 && matches!(rest[0].as_str(), "--file" | "--target") => {
+            navigate(&root, &pipe, args)
+        }
+        "symbol" if !rest.is_empty() => navigate(&root, &pipe, args),
+        "outline" if !rest.is_empty() => navigate(&root, &pipe, args),
         "references" | "implementation" | "definition" | "hover" | "callers" | "callees"
             if rest.len() >= 3 =>
         {
@@ -78,7 +100,11 @@ pub fn run() -> Result<()> {
 
 fn navigate(root: &Path, pipe: &Path, args: &[String]) -> Result<()> {
     let options = options(None)?;
-    println!("{}", exchange(root, pipe, &json!(args), Some(&options))?);
+    let output = exchange(root, pipe, &json!(args), Some(&options))?;
+    println!("{output}");
+    if matches!(output["status"].as_str(), Some("requirements_unsatisfied" | "cursor_expired")) {
+        std::process::exit(2)
+    }
     Ok(())
 }
 
@@ -90,7 +116,21 @@ fn is_workspace(dir: &Path) -> bool {
 }
 
 fn discover(dir: &Path) -> PathBuf {
+    let mut java_root = None;
     for path in dir.ancestors() {
+        if java_root.is_none()
+            && [
+                "pom.xml",
+                "settings.gradle",
+                "settings.gradle.kts",
+                "build.gradle",
+                "build.gradle.kts",
+            ]
+            .iter()
+            .any(|name| path.join(name).is_file())
+        {
+            java_root = Some(path);
+        }
         if is_workspace(path) {
             return path.to_owned();
         }
@@ -109,10 +149,10 @@ fn discover(dir: &Path) -> PathBuf {
                     return only;
                 }
             }
-            break;
+            return java_root.unwrap_or(path).to_owned();
         }
     }
-    dir.to_owned()
+    java_root.unwrap_or(dir).to_owned()
 }
 
 // On macOS an editor may open /var/... while the daemon uses /private/var/...
@@ -200,6 +240,8 @@ fn exchange(root: &Path, pipe: &Path, args: &Value, options: Option<&Value>) -> 
     let definition = args.pointer("/request/method").and_then(Value::as_str)
         == Some("textDocument/definition")
         || args.get(0).and_then(Value::as_str) == Some("definition");
+    let mutation = args.get(0).and_then(Value::as_str) == Some("reindex")
+        || args.pointer("/request/method").and_then(Value::as_str) == Some("jabar/reindex");
     let status = json!(["status"]);
     loop {
         ensure!(
@@ -288,7 +330,7 @@ fn exchange(root: &Path, pipe: &Path, args: &Value, options: Option<&Value>) -> 
                 && !response.exists()
             {
                 ensure!(
-                    options.is_some() && restarts < 1,
+                    !mutation && options.is_some() && restarts < 1,
                     "workspace server stopped before answering"
                 );
                 break;
@@ -454,57 +496,129 @@ fn request(client: &Connection, method: &str, params: Value) -> Result<Value> {
 }
 
 fn query(client: &Connection, root: &Path, args: &[String]) -> Result<Value> {
-    let (command, file, rest) = match args {
-        [cmd] if cmd == "status" => return request(client, "jabar/status", json!({})),
-        [cmd, name] if cmd == "symbol" => {
-            return request(client, "workspace/symbol", json!({"query":name}));
-        }
-        [cmd, file, rest @ ..] => (cmd.as_str(), file, rest),
-        _ => bail!("{HELP}"),
-    };
-    let uri = if file.starts_with("file:") {
-        Url::parse(file)?
-    } else {
-        Url::from_file_path(root.join(file)).map_err(|_| anyhow!("invalid path"))?
-    };
-    let uri = workspace_uri(root, uri);
-    let mut params = json!({"textDocument":{"uri":uri}});
-    if command == "outline" && rest.is_empty() {
-        return request(client, "textDocument/documentSymbol", params);
+    if let [cmd, flag, path] = args
+        && cmd == "explain"
+        && flag == "--file"
+    {
+        let uri = Url::from_file_path(root.join(path)).map_err(|_| anyhow!("invalid path"))?;
+        return request(
+            client,
+            "jabar/explain",
+            json!({"operation":"outline","textDocument":{"uri":uri}}),
+        );
     }
-    let [line, column, flags @ ..] = rest else { bail!("{HELP}") };
-    params["position"] = json!({"line":line.parse::<u32>()?, "character":column.parse::<u32>()?});
+    if args.first().is_some_and(|cmd| cmd == "explain") {
+        return navigation(client, root, &args[1..], true);
+    }
+    let extended = args
+        .iter()
+        .any(|arg| arg == "--extended" || arg == "--all" || arg.starts_with("--require-"))
+        || (matches!(args[0].as_str(), "symbol" | "callers" | "callees")
+            && args.iter().any(|a| a == "--limit" || a == "--cursor"));
+    match args {
+        [cmd, flags @ ..] if cmd == "coverage" => {
+            let mut options = json!({});
+            let mut flags = flags.iter();
+            while let Some(flag) = flags.next() {
+                match flag.as_str() {
+                    "--failed" => options["failed"] = json!(true),
+                    "--unindexed" => options["unindexed"] = json!(true),
+                    "--tests" => options["tests"] = json!(true),
+                    "--target" => {
+                        options["target"] = json!(flags.next().context("missing target")?)
+                    }
+                    "--limit" => {
+                        options["limit"] =
+                            json!(flags.next().context("missing limit")?.parse::<usize>()?)
+                    }
+                    "--cursor" => {
+                        options["cursor"] = json!(flags.next().context("missing cursor")?)
+                    }
+                    _ => bail!("{HELP}"),
+                }
+            }
+            request(client, "jabar/coverage", options)
+        }
+        [cmd, flag, target] if cmd == "reindex" && flag == "--target" => {
+            request(client, "jabar/reindex", json!({"target":target}))
+        }
+        [cmd, flag, file] if cmd == "reindex" && flag == "--file" => {
+            request(client, "jabar/reindex", json!({"file":file}))
+        }
+        [cmd] if cmd == "reindex" => request(client, "jabar/reindex", json!({})),
+        [cmd] if cmd == "status" => request(client, "jabar/status", json!({})),
+        _ => navigation(client, root, args, extended),
+    }
+}
+
+fn navigation(client: &Connection, root: &Path, args: &[String], extended: bool) -> Result<Value> {
+    let [command, subject, rest @ ..] = args else { bail!("{HELP}") };
+    let command = command.as_str();
+    let mut params = json!({});
+    let mut flags = rest.iter();
+    if command == "symbol" {
+        params["query"] = json!(subject);
+    } else {
+        let uri = if subject.starts_with("file:") {
+            Url::parse(subject)?
+        } else {
+            Url::from_file_path(root.join(subject)).map_err(|_| anyhow!("invalid path"))?
+        };
+        params["textDocument"] = json!({"uri":workspace_uri(root,uri)});
+        if command != "outline" {
+            let line = flags.next().context("missing line")?.parse::<u32>()?;
+            let character = flags.next().context("missing column")?.parse::<u32>()?;
+            params["position"] = json!({"line":line,"character":character});
+        }
+    }
     if command == "references" {
         params["context"] = json!({"includeDeclaration":false});
-        params["limit"] = json!(100);
-        let mut flags = flags.iter();
-        while let Some(flag) = flags.next() {
-            match flag.as_str() {
-                "--include-declaration" => params["context"]["includeDeclaration"] = json!(true),
-                "--limit" => {
-                    params["limit"] =
-                        json!(flags.next().context("missing limit")?.parse::<usize>()?)
-                }
-                "--cursor" => {
-                    params["cursor"] =
-                        serde_json::from_str(flags.next().context("missing cursor")?)?
-                }
-                _ => bail!("{HELP}"),
+    }
+    let mut all = false;
+    let mut offset = 0usize;
+    while let Some(flag) = flags.next() {
+        match flag.as_str() {
+            "--extended" if extended => {}
+            "--all" if extended => all = true,
+            "--limit" if extended || matches!(command, "references" | "implementation") => {
+                params["limit"] = json!(flags.next().context("missing limit")?.parse::<usize>()?);
             }
+            "--offset" if !extended && command == "implementation" => {
+                offset = flags.next().context("missing offset")?.parse()?
+            }
+            "--cursor" if extended || command == "references" => {
+                let token = flags.next().context("missing cursor")?;
+                params["cursor"] = if extended || !token.starts_with('{') {
+                    json!(token)
+                } else {
+                    serde_json::from_str(token)?
+                };
+            }
+            "--include-declaration" if command == "references" => {
+                params["context"]["includeDeclaration"] = json!(true)
+            }
+            "--require-fresh" => params["requireFresh"] = json!(true),
+            "--require-complete" => params["requireComplete"] = json!(true),
+            "--require-compiler" => params["requireCompiler"] = json!(true),
+            "--require-semantic" => params["requireSemantic"] = json!(true),
+            _ => bail!("{HELP}"),
+        }
+    }
+    if extended {
+        params["operation"] = json!(command);
+        let page = request(client, "jabar/query", params.clone())?;
+        return if all { collect_pages(client, params, page) } else { Ok(page) };
+    }
+    if command == "references" {
+        if params["limit"].is_null() {
+            params["limit"] = json!(100)
         }
         return request(client, "jabar/references", params);
     }
     if command == "implementation" {
         // The standard LSP returns all implementors. Keep that potentially
         // large array inside the server instead of flooding agent stdout.
-        let (mut offset, mut limit) = (0usize, 100usize);
-        for pair in flags.chunks(2) {
-            match pair {
-                [flag, value] if flag == "--offset" => offset = value.parse()?,
-                [flag, value] if flag == "--limit" => limit = value.parse()?,
-                _ => bail!("{HELP}"),
-            }
-        }
+        let limit = params["limit"].as_u64().unwrap_or(100) as usize;
         ensure!((1..=5000).contains(&limit), "limit must be between 1 and 5000");
         let Value::Array(all) = request(client, "textDocument/implementation", params)? else {
             bail!("expected an implementation array");
@@ -515,8 +629,9 @@ fn query(client: &Connection, root: &Path, args: &[String]) -> Result<Value> {
         return Ok(json!({"locations":locations, "returned":locations.len(), "total":total,
             "nextOffset":(end < total).then_some(end)}));
     }
-    ensure!(flags.is_empty(), "{HELP}");
     let method = match command {
+        "symbol" => "workspace/symbol",
+        "outline" => "textDocument/documentSymbol",
         "definition" => "textDocument/definition",
         "hover" => "textDocument/hover",
         "callers" | "callees" => {
@@ -532,4 +647,46 @@ fn query(client: &Connection, root: &Path, args: &[String]) -> Result<Value> {
         _ => bail!("{HELP}"),
     };
     request(client, method, params)
+}
+
+fn collect_pages(client: &Connection, mut params: Value, mut result: Value) -> Result<Value> {
+    while let Some(token) = result["nextCursor"].as_str() {
+        params["cursor"] = json!(token);
+        let mut page = request(client, "jabar/query", params.clone())?;
+        if page["status"] != "resolved" {
+            return Ok(page);
+        }
+        if page["generation"] != result["generation"]
+            || page["total"] != result["total"]
+            || page["symbol"] != result["symbol"]
+            || page["returned"] == 0
+        {
+            return Ok(
+                json!({"status":"cursor_expired","retryable":true,"message":"Query results changed during enumeration"}),
+            );
+        }
+        for key in ["backends", "warnings"] {
+            let values = result[key].as_array_mut().context("invalid page metadata")?;
+            for item in page[key].as_array().context("invalid page metadata")? {
+                if !values.contains(item) {
+                    values.push(item.clone())
+                }
+            }
+        }
+        if result["resolution"] != page["resolution"] {
+            result["resolution"] = json!("syntactic_declaration");
+        }
+        if page["freshness"] != "current" {
+            result["freshness"] = page["freshness"].take()
+        }
+        if page["coverage"]["state"] == "partial" {
+            result["coverage"] = page["coverage"].take()
+        }
+        let rows = result["results"].as_array_mut().context("invalid query page")?;
+        rows.append(page["results"].as_array_mut().context("invalid query page")?);
+        result["returned"] = json!(rows.len());
+        result["nextCursor"] = page["nextCursor"].take();
+        result["truncated"] = page["truncated"].take();
+    }
+    Ok(result)
 }

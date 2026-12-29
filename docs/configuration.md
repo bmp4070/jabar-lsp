@@ -16,6 +16,9 @@ through its `jabar.javaHome` setting.
   "bazel": "bazel",
 
   "index": {
+    // auto, native, scip or hybrid
+    "mode": "auto",
+    "native": { "exclude": ["generated/**"] },
     // Run the aspect at startup when no index is found. Off by default.
     "auto": true,
     // What to index. Scope it -- see below.
@@ -44,6 +47,15 @@ For a configured base, Jabar asks that exact Bazel invocation for its
 workspace `bazel-bin` symlink, because another Bazel invocation may have
 repointed that symlink at a different output base. Discovery, cache validation,
 and watching all use the pinned directory.
+
+## Index mode and source discovery
+
+The default `index.mode` is `auto`. Use `native` for source-only navigation,
+`scip` for compiler-only navigation or `hybrid` for both. The `index.native`
+object accepts `include` and `exclude` glob lists. The optional
+`semanticEngine: "ristretto"` setting requires a feature-enabled build.
+See [hybrid indexing](hybrid-indexing.md) for the build command, query
+contract and resource limits.
 
 ## `index.auto` — off by default
 

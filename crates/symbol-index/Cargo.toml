@@ -8,6 +8,7 @@ publish.workspace = true
 
 [dependencies]
 paths.workspace = true
+indexmap.workspace = true
 
 protobuf.workspace = true
 rustc-hash.workspace = true
