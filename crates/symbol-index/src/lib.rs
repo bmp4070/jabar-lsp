@@ -182,6 +182,12 @@ pub struct Definition {
     pub enclosing: Option<Range>,
 }
 
+/// An incoming call group materialized only for the requested page.
+pub struct Caller {
+    pub definition: Definition,
+    pub sites: Vec<(Range, PositionEncoding)>,
+}
+
 /// One borrowed use of a symbol somewhere other than its definition.
 ///
 /// References are stored compactly inside [`SymbolIndex`]. This view preserves
@@ -510,6 +516,14 @@ impl SymbolIndex {
                 return false;
             }
         };
+        if index
+            .documents
+            .iter()
+            .any(|doc| !paths::workspace::relative(Path::new(&doc.relative_path)))
+        {
+            tracing::warn!(origin, "invalid SCIP document path");
+            return false;
+        }
         self.shards += 1;
 
         let mut touched = FxHashSet::default();
@@ -687,6 +701,13 @@ impl SymbolIndex {
     }
 
     fn validate_snapshot(&self) -> io::Result<()> {
+        let paths = self
+            .document_paths()
+            .chain(self.reference_paths.iter().map(String::as_str))
+            .chain(self.definitions.iter().map(|d| d.path.as_str()));
+        if paths.into_iter().any(|path| !paths::workspace::relative(Path::new(path))) {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid snapshot path"));
+        }
         let path_count = self.reference_paths.len();
         if self.references.values().flatten().any(|reference| reference.path as usize >= path_count)
         {
@@ -871,13 +892,60 @@ impl SymbolIndex {
     /// Innermost wins, so a call inside a nested class's method attributes to
     /// that method rather than to the outer one containing it.
     pub fn enclosing_callable(&self, path: &str, range: Range) -> Option<&Definition> {
-        self.by_path
-            .get(path)?
-            .iter()
-            .map(|&i| &self.definitions[i])
-            .filter(|def| matches!(def.kind, SymbolKind::Method | SymbolKind::Constructor))
-            .filter(|def| def.enclosing.is_some_and(|span| encloses(&span, &range)))
-            .min_by_key(|def| def.enclosing.map(|s| span_len(&s)).unwrap_or(u64::MAX))
+        innermost(self.by_path.get(path)?.iter().map(|&i| &self.definitions[i]), range)
+    }
+
+    /// Count caller groups without retaining entire outlines or converting
+    /// locations for callers outside the requested page.
+    pub fn incoming_page(
+        &self,
+        symbol: &str,
+        page: std::ops::Range<usize>,
+        include: impl FnMut(&str) -> bool,
+    ) -> (Vec<Caller>, usize) {
+        self.group_callers(symbol, page, include, |path| {
+            Ok::<_, std::convert::Infallible>(
+                self.definitions_in(path).into_iter().cloned().collect(),
+            )
+        })
+        .unwrap()
+    }
+
+    fn group_callers<E>(
+        &self,
+        symbol: &str,
+        page: std::ops::Range<usize>,
+        mut include: impl FnMut(&str) -> bool,
+        mut outline: impl FnMut(&str) -> Result<Vec<Definition>, E>,
+    ) -> Result<(Vec<Caller>, usize), E> {
+        let mut files = indexmap::IndexMap::<&str, Vec<Reference<'_>>>::new();
+        for reference in self.references(symbol) {
+            files.entry(reference.path).or_default().push(reference);
+        }
+        let mut total = 0;
+        let mut selected = Vec::new();
+        for (path, refs) in files {
+            if !include(path) {
+                continue;
+            }
+            let definitions = outline(path)?;
+            let mut callers = FxHashMap::default();
+            for reference in refs {
+                let Some(def) = innermost(definitions.iter(), reference.range) else { continue };
+                let id = *callers.entry((&def.symbol, def.range)).or_insert_with(|| {
+                    let id = total;
+                    total += 1;
+                    if page.contains(&id) {
+                        selected.push(Caller { definition: def.clone(), sites: vec![] });
+                    }
+                    id
+                });
+                if page.contains(&id) {
+                    selected[id - page.start].sites.push((reference.range, reference.encoding));
+                }
+            }
+        }
+        Ok((selected, total))
     }
 
     /// Symbols referenced within `span` in `path`, excluding definitions.
@@ -956,6 +1024,10 @@ impl SymbolIndex {
     }
 
     /// Total occurrences held, across every file.
+    pub fn document_paths(&self) -> impl Iterator<Item = &str> {
+        self.occurrences.keys().chain(self.by_path.keys()).map(String::as_str)
+    }
+
     pub fn occurrence_count(&self) -> usize {
         self.occurrences.values().map(Vec::len).sum()
     }
@@ -1021,6 +1093,16 @@ impl SymbolIndex {
 }
 
 /// Whether `outer` wholly contains `inner`.
+fn innermost<'a>(
+    definitions: impl Iterator<Item = &'a Definition>,
+    range: Range,
+) -> Option<&'a Definition> {
+    definitions
+        .filter(|def| matches!(def.kind, SymbolKind::Method | SymbolKind::Constructor))
+        .filter(|def| def.enclosing.is_some_and(|span| encloses(&span, &range)))
+        .min_by_key(|def| def.enclosing.map(|span| span_len(&span)).unwrap_or(u64::MAX))
+}
+
 fn encloses(outer: &Range, inner: &Range) -> bool {
     (inner.start_line, inner.start_col) >= (outer.start_line, outer.start_col)
         && (inner.end_line, inner.end_col) <= (outer.end_line, outer.end_col)
@@ -1395,6 +1477,19 @@ mod tests {
             Err(error) => error,
         };
         assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+    }
+
+    #[test]
+    fn unsafe_document_paths_reject_the_whole_shard() {
+        for path in ["/absolute.java", "../other.java", "src/../other.java", ""] {
+            let mut shard = Index::new();
+            let mut doc = scip::types::Document::new();
+            doc.relative_path = path.into();
+            shard.documents.push(doc);
+            let mut index = SymbolIndex::default();
+            assert!(!index.add_shard(&shard.write_to_bytes().unwrap(), "test"));
+            assert_eq!(index.shard_count(), 0);
+        }
     }
 
     #[test]

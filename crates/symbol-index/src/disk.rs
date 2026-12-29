@@ -12,7 +12,7 @@ use std::io::Read;
 use std::path::Path;
 
 const APPLICATION_ID: i64 = 0x4a_42_52_44;
-const FORMAT_VERSION: i64 = 5;
+const FORMAT_VERSION: i64 = 6;
 pub const PIECES: usize = 16;
 const _: () = assert!(PIECES > 0 && PIECES <= u16::BITS as usize);
 
@@ -628,10 +628,13 @@ mod tests {
         DiskDefinitionIndex::create_new(&path, &index, || true).unwrap();
         let disk = DiskDefinitionIndex::open(&path).unwrap();
         let target = index.definition("narrow").unwrap();
-        let incoming = disk.calls("narrow", &target.path, target.range, true, 100).unwrap();
-        let r = incoming.references("narrow").next().unwrap();
-        assert_eq!(incoming.enclosing_callable(r.path, r.range).unwrap().symbol, "caller");
-        let outgoing = disk.calls("caller", &owner.path, owner.range, false, 100).unwrap();
+        let (incoming, total) = disk
+            .incoming_page("narrow", &target.path, target.range, 0..1, |_| true)
+            .unwrap()
+            .unwrap();
+        assert_eq!(total, 1);
+        assert_eq!(incoming[0].definition.symbol, "caller");
+        let outgoing = disk.outgoing_view("caller", &owner.path, owner.range).unwrap();
         assert_eq!(
             outgoing.references_within_callable_site(&owner),
             index.references_within_callable_site(&owner)

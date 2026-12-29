@@ -3,3 +3,5 @@
 /fixtures/megarepo/bazel-*
 # scip-java bootstrapped by shell.nix on first entry
 /.cache/
+
+/tools/ristretto-eval/target/

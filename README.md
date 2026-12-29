@@ -1,24 +1,27 @@
 # jabar
 
 A focused Java navigation language server for Bazel monorepos, built for AI
-coding agents first and editors second. Jabar serves compiler-produced SCIP
-indexes locally, reports index readiness and reference truncation through custom
-methods, and handles edited files conservatively.
+coding agents first and editors second. Jabar indexes Java declarations from
+source, serves compiler-produced SCIP indexes locally and reports coverage,
+freshness and pagination through extended queries.
 
 ## Codex and Claude Code
 
 On macOS and Linux, build Jabar and put the binary on your PATH. Run a
-navigation command anywhere inside an indexed Bazel workspace.
+navigation command inside a Java workspace.
 
 ```sh
 cargo build --release --locked -p jabar-server
 export PATH="$PWD/target/release:$PATH"
-cd /path/to/bazel/workspace
-jabar symbol RetryPolicy
+cd /path/to/java/workspace
+jabar symbol RetryPolicy --extended
 jabar status
+jabar coverage
 ```
 
-The first query starts a workspace daemon and waits for the index. Subsequent
+The first query starts a workspace daemon. Source-only search and outlines
+work without a build. See [hybrid indexing](docs/hybrid-indexing.md) for
+modes, strict queries, the optional semantic backend and measurements. Subsequent
 commands and the [Claude Code plugin](editors/claude-code/README.md) reuse
 it. Idle daemons exit after 30 minutes. See [Using Jabar from Codex](docs/codex.md)
 for JSON output, paging and configuration. Standalone stdio LSP remains
@@ -26,7 +29,7 @@ available with no arguments or `--stdio`.
 
 ## Status
 
-**All nine client operations work end to end** — `workspace/symbol`,
+**SCIP supports all nine client operations** — `workspace/symbol`,
 `textDocument/definition`, `textDocument/references`, `textDocument/hover`,
 `textDocument/implementation`, `textDocument/documentSymbol`, and the call
 hierarchy trio. Given SCIP shards produced by the aspect in
@@ -67,8 +70,8 @@ and formatting are outside the current scope. Mature Java IDE servers provide
 those editing features; Jabar concentrates on cross-target repository
 investigation and local deployment. `jabar/status` makes readiness and
 verification visible, while `jabar/references` reports the loaded-index total
-and a continuation cursor for pages of up to 5,000 results. Workspace-symbol and call-hierarchy
-responses have smaller caps and do not currently report totals to clients.
+and a continuation cursor for pages of up to 5,000 results. Standard workspace-symbol and call-hierarchy responses retain their caps.
+Use `--extended` or `--all` for pagination and totals.
 
 The global index covers the SCIP shards that are present and successfully
 loaded. Jabar does not yet prove that every requested Bazel target produced a

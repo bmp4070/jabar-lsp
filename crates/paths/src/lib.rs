@@ -15,6 +15,8 @@
 //! path containing `..` is still absolute and still accepted — resolving those
 //! requires touching the filesystem, which this crate deliberately never does.
 
+pub mod workspace;
+
 use std::borrow::Borrow;
 use std::fmt;
 use std::ops::Deref;

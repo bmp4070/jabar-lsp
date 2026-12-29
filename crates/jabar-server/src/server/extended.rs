@@ -1,0 +1,548 @@
+use super::*;
+use crate::analysis::{
+    BackendKind, CoverageState, Freshness, QueryResult, QueryStatus, Requirements, ResolutionKind,
+};
+use serde_json::{Value, json};
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Options {
+    operation: Operation,
+    limit: Option<usize>,
+    cursor: Option<String>,
+    #[serde(flatten)]
+    requirements: Requirements,
+}
+
+#[derive(Clone, Copy, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+enum Operation {
+    Symbol,
+    Outline,
+    Definition,
+    Hover,
+    Implementation,
+    References,
+    Callers,
+    Callees,
+}
+
+impl Operation {
+    fn syntax(self) -> bool {
+        matches!(self, Self::Symbol | Self::Outline)
+    }
+    fn semantic(self) -> Option<&'static str> {
+        match self {
+            Self::Definition => Some("definition"),
+            Self::References => Some("references"),
+            Self::Hover => Some("hover"),
+            _ => None,
+        }
+    }
+}
+
+struct Page {
+    key: u64,
+    offset: usize,
+    limit: usize,
+    reference: Option<ReferenceCursor>,
+    continuation: bool,
+}
+
+impl Page {
+    fn parse(
+        keys: &RandomState,
+        generation: &str,
+        params: &mut Value,
+        options: &Options,
+    ) -> Result<Option<Self>, RequestError> {
+        let limit = options.limit.unwrap_or(100);
+        if !(1..=handlers::REFERENCE_LIMIT).contains(&limit) {
+            return Err(RequestError::new(
+                ErrorCode::InvalidParams,
+                "limit must be between 1 and 5000".into(),
+            ));
+        }
+        let map = params.as_object_mut().ok_or_else(|| {
+            RequestError::new(ErrorCode::InvalidParams, "expected query object".into())
+        })?;
+        map.remove("cursor");
+        map.remove("limit");
+        let key = keys.hash_one((generation, params.to_string()));
+        let mut page =
+            Self { key, offset: 0, limit, reference: None, continuation: options.cursor.is_some() };
+        if let Some(token) = options.cursor.as_deref() {
+            let (base, tag) = token.split_once(':').map_or((token, None), |(s, t)| (s, Some(t)));
+            let key = tag.map_or(key, |tag| keys.hash_one((key, tag)));
+            let Some(offset) = parse_cursor(keys, key, base) else { return Ok(None) };
+            if offset.checked_add(limit).is_none() {
+                return Ok(None);
+            }
+            page.offset = offset;
+            if let Some(tag) = tag {
+                page.reference = Some(ReferenceCursor { ordinal: offset, tag: tag.into() });
+            }
+        }
+        Ok(Some(page))
+    }
+
+    fn range(&self) -> std::ops::Range<usize> {
+        self.offset..self.offset + self.limit
+    }
+
+    fn set(
+        &self,
+        answer: &mut QueryResult,
+        keys: &RandomState,
+        value: Value,
+        count: Option<usize>,
+        already_paged: bool,
+    ) {
+        let items = match value {
+            Value::Null => vec![],
+            Value::Array(rows) => rows,
+            other => vec![other],
+        };
+        let total = count.unwrap_or(items.len());
+        let skip = if already_paged { 0 } else { self.offset };
+        answer.results = items.into_iter().skip(skip).take(self.limit).collect();
+        answer.total = Some(total);
+        if self.offset + self.limit < total {
+            answer.next_cursor = Some(cursor(keys, self.key, self.offset + self.limit));
+        }
+    }
+}
+
+fn cursor(keys: &RandomState, key: u64, offset: usize) -> String {
+    format!("{offset}.{:016x}", keys.hash_one((key, offset)))
+}
+
+fn parse_cursor(keys: &RandomState, key: u64, token: &str) -> Option<usize> {
+    let offset = token.split_once('.')?.0.parse().ok()?;
+    (cursor(keys, key, offset) == token).then_some(offset)
+}
+
+fn expired() -> Value {
+    json!({"status":"cursor_expired","retryable":true,"message":"The query or index changed. Restart without a cursor."})
+}
+
+impl Server {
+    pub(super) fn coverage_report(&self, params: Value) -> Result<Value, RequestError> {
+        let mut report = json!({"source":self.source.as_ref().map(SourceIndex::progress),"build":self.coverage,
+            "scip":{"state":"unknown","shards":self.index_shards.as_ref().map(Vec::len),"shardsVerified":self.shards_verified,"targets":self.config.index.targets},
+            "staleDocuments":self.external_stale.len()+self.stale_documents.len()});
+        #[cfg(feature = "native-semantic")]
+        if let Some(snapshot) =
+            self.source.as_ref().and_then(|s| s.semantic.lock().unwrap().clone())
+        {
+            report["nativeSemantic"] = json!({"state":"partial","analysed":snapshot.files().len()});
+        }
+        let Some(build) = &self.coverage else { return Ok(report) };
+        if params["tests"] == true {
+            report["build"] = Value::Null;
+            report["warning"] = json!("The build report does not classify test targets");
+            return Ok(report);
+        }
+        let target = params["target"].as_str();
+        let include = |label: &str| {
+            target.is_none_or(|pattern| {
+                pattern == label
+                    || pattern.strip_suffix("...").is_some_and(|prefix| label.starts_with(prefix))
+            })
+        };
+        let mut entries = std::collections::BTreeMap::new();
+        if params["failed"] != true && params["unindexed"] != true {
+            for (label, paths) in &build.outputs {
+                if include(label) {
+                    entries
+                        .insert(label, json!({"target":label,"outputs":paths,"state":"produced"}));
+                }
+            }
+        }
+        if params["failed"] != true {
+            for label in &build.skipped {
+                if include(label) {
+                    entries.insert(label, json!({"target":label,"state":"skipped"}));
+                }
+            }
+        }
+        for label in &build.failed {
+            if include(label) {
+                entries.insert(label, json!({"target":label,"state":"failed"}));
+            }
+        }
+        if params.as_object().is_some_and(|m| !m.is_empty()) {
+            let limit = params["limit"].as_u64().unwrap_or(100) as usize;
+            if !(1..=5000).contains(&limit) {
+                return Err(RequestError::new(ErrorCode::InvalidParams, "invalid limit".into()));
+            }
+            let key = self.reference_cursor_keys.hash_one((
+                self.query_generation(),
+                target,
+                params["failed"] == true,
+                params["unindexed"] == true,
+            ));
+            let offset = match params["cursor"].as_str() {
+                Some(token) => match parse_cursor(&self.reference_cursor_keys, key, token) {
+                    Some(n) => n,
+                    None => return Ok(expired()),
+                },
+                None => 0,
+            };
+            let total = entries.len();
+            let results = entries.into_values().skip(offset).take(limit).collect::<Vec<_>>();
+            let end = offset + results.len();
+            report["build"] = Value::Null;
+            report["total"] = json!(total);
+            report["returned"] = json!(results.len());
+            report["truncated"] = json!(end < total);
+            report["results"] = json!(results);
+            report["nextCursor"] =
+                json!((end < total).then(|| cursor(&self.reference_cursor_keys, key, end)));
+        }
+        Ok(report)
+    }
+
+    fn query_generation(&self) -> String {
+        let mut overlays: Vec<_> = self
+            .documents
+            .iter()
+            .map(|(path, doc)| (path.to_string(), doc.version, &doc.text))
+            .collect();
+        overlays.sort_unstable();
+        let revision = self.source.as_ref().map(|s| s.progress().revision);
+        let key = self.reference_cursor_keys.hash_one((
+            self.cache_epoch.load(Ordering::SeqCst),
+            revision,
+            overlays,
+            self.encoding == PositionEncoding::Utf8,
+        ));
+        format!("{key:016x}")
+    }
+
+    pub(super) fn extended(&mut self, mut params: Value) -> Result<Value, RequestError> {
+        let options: Options = serde_json::from_value(params.clone())?;
+        let generation = self.query_generation();
+        let Some(page) =
+            Page::parse(&self.reference_cursor_keys, &generation, &mut params, &options)?
+        else {
+            return Ok(expired());
+        };
+        let mut answer = QueryResult::new(generation);
+        match self.route(options.operation, params, &page, &mut answer) {
+            Err(err) if matches!(err.code, ErrorCode::ContentModified) && page.continuation => {
+                return Ok(expired());
+            }
+            Err(err) if matches!(err.code, ErrorCode::ContentModified) => {
+                answer.status = QueryStatus::Stale;
+                answer.freshness = Freshness::Stale;
+                answer.warnings.push(err.message);
+            }
+            result => result?,
+        }
+        if answer.generation != self.query_generation() && page.continuation {
+            return Ok(expired());
+        }
+        answer.returned = answer.results.len();
+        answer.truncated = answer.next_cursor.is_some();
+        if answer.status == QueryStatus::Unresolved
+            && answer.resolution != ResolutionKind::Unresolved
+        {
+            answer.status = if answer.results.is_empty() {
+                QueryStatus::NoMatch
+            } else {
+                QueryStatus::Resolved
+            };
+        }
+        answer.enforce(options.requirements);
+        Ok(serde_json::to_value(answer)?)
+    }
+
+    fn route(
+        &mut self,
+        op: Operation,
+        params: Value,
+        page: &Page,
+        answer: &mut QueryResult,
+    ) -> Result<(), RequestError> {
+        if !self.has_index() {
+            answer.status = if self.startup_running {
+                QueryStatus::IndexLoading
+            } else {
+                QueryStatus::IndexUnavailable
+            };
+            return Ok(());
+        }
+        if let Some(operation) = op.semantic()
+            && self.try_semantic(operation, &params, page, answer)?
+        {
+            return Ok(());
+        }
+        let compiler = self.sqlite.is_some() || self.index.is_some();
+        if !compiler && !op.syntax() {
+            answer.status = QueryStatus::Unsupported;
+            answer.warnings.push("This operation requires a semantic backend".into());
+            return Ok(());
+        }
+        if op.syntax() {
+            self.declarations(op, params, page, answer)?;
+        } else {
+            self.compiler_query(op, params, page, answer)?;
+        }
+        if answer.backends.contains(&BackendKind::Scip) {
+            answer
+                .warnings
+                .push("Compiler target coverage and source provenance are unverified".into());
+            if self.coverage.as_ref().is_some_and(|c| c.state == "partial") {
+                answer.coverage.state = CoverageState::Partial;
+                answer.warnings.push("The last recorded Bazel build was partial".into());
+            }
+        }
+        Ok(())
+    }
+
+    fn declarations(
+        &mut self,
+        op: Operation,
+        params: Value,
+        page: &Page,
+        answer: &mut QueryResult,
+    ) -> Result<(), RequestError> {
+        let (rows, total, source_count) = if op == Operation::Symbol {
+            let results = self.workspace_symbol(params, page.range().end)?;
+            let count = results.source_count.saturating_sub(page.offset).min(page.limit);
+            (serde_json::to_value(results.symbols)?, Some(results.total), count)
+        } else {
+            let doc: lsp_types::DocumentSymbolParams = serde_json::from_value(params.clone())?;
+            if !self.outline_available(&doc.text_document.uri) {
+                answer.status = QueryStatus::FileNotIndexed;
+                return Ok(());
+            }
+            let (rows, source) = self.document_symbols(params)?;
+            (rows, None, if source { page.limit } else { 0 })
+        };
+        page.set(answer, &self.reference_cursor_keys, rows, total, false);
+        self.declaration_evidence(answer, source_count);
+        Ok(())
+    }
+
+    fn outline_available(&self, uri: &lsp_types::Url) -> bool {
+        let Some((root, path)) = self.resolve_query(uri) else { return false };
+        self.documents.is_open(&VfsPath::Real(root.join(&path)))
+            || self.observations.contains(&path)
+            || paths::workspace::checked_path(Path::new(root.as_str()), Path::new(&path))
+                .ok()
+                .and_then(|file| file.metadata().ok())
+                .is_some_and(|m| m.is_file() && m.len() <= paths::workspace::MAX_SOURCE_BYTES)
+    }
+
+    fn declaration_evidence(&self, answer: &mut QueryResult, source_count: usize) {
+        for (i, row) in answer.results.iter_mut().enumerate() {
+            let (backend, resolution) = if i < source_count {
+                (BackendKind::NativeSyntax, ResolutionKind::SyntacticDeclaration)
+            } else {
+                (BackendKind::Scip, ResolutionKind::CompilerIndexed)
+            };
+            row["backend"] = json!(backend);
+            row["resolution"] = json!(resolution);
+        }
+        let compiler = self.sqlite.is_some() || self.index.is_some();
+        if compiler
+            && (source_count < answer.results.len()
+                || (source_count == 0 && answer.results.is_empty()))
+        {
+            answer.backends.push(BackendKind::Scip);
+            answer.resolution = ResolutionKind::CompilerIndexed;
+        }
+        if !compiler || source_count > 0 {
+            answer.backends.push(BackendKind::NativeSyntax);
+            answer.resolution = ResolutionKind::SyntacticDeclaration;
+            answer.coverage.state = CoverageState::Partial;
+            answer.coverage.scope = "source_declarations";
+            if !compiler && !answer.results.is_empty() {
+                answer.freshness = Freshness::Current;
+            }
+        }
+        if self.source.as_ref().is_some_and(|s| s.progress().scanning) {
+            answer.freshness = Freshness::Checking;
+            answer.warnings.push("Source discovery is in progress".into());
+            if answer.results.is_empty() {
+                answer.status = QueryStatus::IndexLoading;
+            }
+        }
+    }
+
+    fn compiler_query(
+        &mut self,
+        op: Operation,
+        params: Value,
+        page: &Page,
+        answer: &mut QueryResult,
+    ) -> Result<(), RequestError> {
+        answer.backends.push(BackendKind::Scip);
+        match op {
+            Operation::References => self.references(params, page, answer)?,
+            Operation::Callers | Operation::Callees => self.calls(op, params, page, answer)?,
+            Operation::Definition | Operation::Implementation | Operation::Hover => {
+                let rows = match op {
+                    Operation::Definition => self.goto_definition(params)?,
+                    Operation::Implementation => self.goto_implementation(params)?,
+                    _ => self.hover(params)?,
+                };
+                if !rows.is_null() && rows != json!([]) {
+                    page.set(answer, &self.reference_cursor_keys, rows, None, false);
+                }
+            }
+            _ => unreachable!("declarations handled separately"),
+        }
+        if answer.total.is_some() {
+            answer.resolution = ResolutionKind::CompilerIndexed;
+        }
+        Ok(())
+    }
+
+    fn references(
+        &mut self,
+        mut params: Value,
+        page: &Page,
+        answer: &mut QueryResult,
+    ) -> Result<(), RequestError> {
+        if page.continuation && page.reference.is_none() {
+            return Err(RequestError::new(
+                ErrorCode::ContentModified,
+                "reference cursor expired".into(),
+            ));
+        }
+        params["limit"] = json!(page.limit);
+        if let Some(token) = &page.reference {
+            params["cursor"] = json!(token)
+        }
+        let mut response = self.find_references(params, true)?;
+        let Some(symbol) = response["symbol"].as_str().filter(|s| !s.is_empty()) else {
+            return Ok(());
+        };
+        answer.symbol = Some(symbol.to_owned());
+        answer.stale_results_suppressed =
+            response["staleResultsSuppressed"].as_u64().unwrap_or_default() as usize;
+        answer.total = response["total"].as_u64().map(|n| n as usize);
+        answer.results = serde_json::from_value(response["locations"].take())?;
+        if !response["nextCursor"].is_null() {
+            let token: ReferenceCursor = serde_json::from_value(response["nextCursor"].take())?;
+            answer.next_cursor = Some(format!(
+                "{}:{}",
+                cursor(
+                    &self.reference_cursor_keys,
+                    self.reference_cursor_keys.hash_one((page.key, &token.tag)),
+                    token.ordinal
+                ),
+                token.tag
+            ));
+        }
+        if answer.stale_results_suppressed > 0 {
+            answer.coverage.state = CoverageState::Partial;
+            answer.warnings.push("Changed files were excluded from compiler results".into());
+            if answer.results.is_empty() {
+                answer.status = QueryStatus::Stale;
+            }
+        }
+        Ok(())
+    }
+
+    fn calls(
+        &mut self,
+        op: Operation,
+        params: Value,
+        page: &Page,
+        answer: &mut QueryResult,
+    ) -> Result<(), RequestError> {
+        let item = match params.get("item") {
+            Some(item) => item.clone(),
+            None => {
+                let items = self.prepare_call_hierarchy(params)?;
+                let Some(item) = items.get(0) else { return Ok(()) };
+                item.clone()
+            }
+        };
+        let direction = if op == Operation::Callers {
+            CallDirection::Incoming
+        } else {
+            CallDirection::Outgoing
+        };
+        let (rows, total) = self.call_hierarchy(json!({"item":item}), direction, page.range())?;
+        page.set(answer, &self.reference_cursor_keys, rows, Some(total), true);
+        Ok(())
+    }
+
+    #[cfg(not(feature = "native-semantic"))]
+    fn try_semantic(
+        &self,
+        _: &str,
+        _: &Value,
+        _: &Page,
+        _: &mut QueryResult,
+    ) -> Result<bool, RequestError> {
+        Ok(false)
+    }
+
+    #[cfg(feature = "native-semantic")]
+    fn try_semantic(
+        &self,
+        operation: &str,
+        params: &Value,
+        page: &Page,
+        answer: &mut QueryResult,
+    ) -> Result<bool, RequestError> {
+        if !self.prefer_native() {
+            return Ok(false);
+        }
+        let native = match self.native_answer(params, operation) {
+            Ok(Some(native)) => native,
+            Ok(None) => return Ok(false),
+            Err(err)
+                if matches!(err.code, ErrorCode::ContentModified | ErrorCode::RequestFailed) =>
+            {
+                answer.status = QueryStatus::IndexLoading;
+                answer.freshness = Freshness::Checking;
+                answer.warnings.push(err.message);
+                return Ok(true);
+            }
+            Err(err) => return Err(err),
+        };
+        answer.backends.push(BackendKind::NativeSemantic);
+        answer.coverage.state = CoverageState::Partial;
+        answer.coverage.scope = "native_workspace";
+        answer.freshness = Freshness::Current;
+        answer.warnings.push(format!(
+            "{} analyzed files, {} diagnostics, system libraries disabled",
+            native.files, native.diagnostics
+        ));
+        if native.resolved {
+            answer.resolution = ResolutionKind::NativeResolved;
+            page.set(answer, &self.reference_cursor_keys, native.value, None, false);
+        }
+        Ok(true)
+    }
+
+    #[cfg(feature = "native-semantic")]
+    fn prefer_native(&self) -> bool {
+        if self.config.index.native.semantic_engine.as_deref() != Some("ristretto") {
+            return false;
+        }
+        let Some(source) = &self.source else { return false };
+        if self.sqlite.is_none() && self.index.is_none() {
+            return true;
+        }
+        if !self.stale_documents.is_empty() {
+            return true;
+        }
+        let Some(root) = &self.workspace_root else { return false };
+        let snapshot = source.semantic.lock().unwrap().clone();
+        snapshot.is_some_and(|s| {
+            s.files().iter().any(|file| {
+                let path = file.path().to_string_lossy();
+                !self.observations.contains(&path)
+                    || self.observations.stale(Path::new(root.as_str()), &path)
+            })
+        })
+    }
+}

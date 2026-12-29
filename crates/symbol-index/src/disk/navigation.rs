@@ -16,8 +16,9 @@ pub(super) struct Row<'a>(pub u8, pub &'a str, pub Vec<u8>);
 #[derive(Default, Serialize, Deserialize)]
 pub(super) struct Names {
     folded: String,
-    // End byte offset, SQLite definition rowid, declaration ordinal.
-    sites: Vec<(u32, u32, u32)>,
+    paths: Vec<String>,
+    // End byte offset, SQLite definition rowid, declaration ordinal, path id.
+    sites: Vec<(u32, u32, u32, u32)>,
 }
 
 pub(super) type Catalog = OnceCell<Names>;
@@ -43,9 +44,14 @@ pub(super) fn rows<'a>(
     });
     let mut names = Names::default();
     let id = |n: usize| u32::try_from(n).map_err(|_| Error::InvalidFormat);
+    let mut paths = rustc_hash::FxHashMap::default();
     for (d, row, site) in sites {
         names.folded.push_str(&d.name.to_lowercase());
-        names.sites.push((id(names.folded.len())?, id(row)?, id(site)?));
+        let path = *paths.entry(d.path.as_str()).or_insert_with(|| {
+            names.paths.push(d.path.clone());
+            names.paths.len() - 1
+        });
+        names.sites.push((id(names.folded.len())?, id(row)?, id(site)?, id(path)?));
     }
     let mut rows = vec![Row(NAMES, "", encode(&names)?)];
     if segmented {
@@ -179,6 +185,17 @@ impl DiskDefinitionIndex {
         Err(Error::InvalidFormat)
     }
 
+    pub fn document_paths(&self) -> Result<Vec<String>, Error> {
+        let mut paths = Vec::new();
+        for db in &self.db {
+            let mut stmt = db.prepare("SELECT path FROM files")?;
+            for path in stmt.query_map([], |r| r.get(0))? {
+                paths.push(path?);
+            }
+        }
+        Ok(paths)
+    }
+
     pub fn file_view(&self, path: &str) -> Result<SymbolIndex, Error> {
         let mut view = SymbolIndex::default();
         let mut occurrences = Vec::new();
@@ -277,81 +294,66 @@ impl DiskDefinitionIndex {
         Ok(())
     }
 
-    pub fn calls(
+    pub fn incoming_page(
         &self,
         symbol: &str,
         path: &str,
         range: Range,
-        incoming: bool,
-        limit: usize,
-    ) -> Result<SymbolIndex, Error> {
-        if incoming {
-            let mut view = SymbolIndex::default();
-            self.load_symbol(&mut view, symbol, Query::References)?;
-            let mut seen = HashSet::new();
-            let mut callers = HashSet::new();
-            let mut files = SymbolIndex::default();
-            for r in view.references(symbol) {
-                if seen.insert(r.path) {
-                    for d in self.outline(r.path)? {
-                        files.insert(d);
-                    }
-                }
-                if let Some(d) = files.enclosing_callable(r.path, r.range) {
-                    callers.insert((d.symbol.clone(), d.path.clone(), d.range));
-                    if callers.len() > limit {
-                        break;
-                    }
-                }
-            }
-            for d in view.definitions {
-                files.insert(d);
-            }
-            files.references = view.references;
-            files.reference_paths = view.reference_paths;
-            Ok(files)
-        } else {
-            let mut view = self.file_view(path)?;
-            for d in self.outline(path)? {
-                view.insert(d);
-            }
-            if let Some(owner) = view.definition_site(symbol, path, range) {
-                let targets: HashSet<String> = view
-                    .references_within_callable_site(owner)
-                    .into_iter()
-                    .map(|(s, _)| s.to_owned())
-                    .collect();
-                for key in targets {
-                    // A local site need not be the canonical declaration.
-                    let defs = self.definitions(&key)?;
-                    if let Some(first) = defs.first() {
-                        let canonical = (first.path.clone(), first.range);
-                        for d in defs {
-                            view.insert(d);
-                        }
-                        if let Some(&id) = view.by_path[&canonical.0].iter().find(|&&i| {
-                            view.definitions[i].symbol == key
-                                && view.definitions[i].range == canonical.1
-                        }) {
-                            let first = view.by_symbol[&key];
-                            if first != id {
-                                let others = view
-                                    .other_definition_sites
-                                    .get_mut(&key)
-                                    .ok_or(Error::InvalidFormat)?;
-                                let pos = others
-                                    .iter()
-                                    .position(|&i| i == id)
-                                    .ok_or(Error::InvalidFormat)?;
-                                others[pos] = first;
-                                view.by_symbol.insert(key, id);
-                            }
-                        }
-                    }
-                }
-            }
-            Ok(view)
+        page: std::ops::Range<usize>,
+        include: impl FnMut(&str) -> bool,
+    ) -> Result<Option<(Vec<crate::Caller>, usize)>, Error> {
+        let mut view = SymbolIndex::default();
+        self.load_symbol(&mut view, symbol, Query::References)?;
+        if view.definition_site(symbol, path, range).is_none() {
+            return Ok(None);
         }
+        view.group_callers(symbol, page, include, |path| self.outline(path)).map(Some)
+    }
+
+    pub fn outgoing_view(
+        &self,
+        symbol: &str,
+        path: &str,
+        range: Range,
+    ) -> Result<SymbolIndex, Error> {
+        let mut view = self.file_view(path)?;
+        for d in self.outline(path)? {
+            view.insert(d);
+        }
+        if let Some(owner) = view.definition_site(symbol, path, range) {
+            let targets: HashSet<String> = view
+                .references_within_callable_site(owner)
+                .into_iter()
+                .map(|(s, _)| s.to_owned())
+                .collect();
+            for key in targets {
+                // A local site need not be the canonical declaration.
+                let defs = self.definitions(&key)?;
+                if let Some(first) = defs.first() {
+                    let canonical = (first.path.clone(), first.range);
+                    for d in defs {
+                        view.insert(d);
+                    }
+                    if let Some(&id) = view.by_path[&canonical.0].iter().find(|&&i| {
+                        view.definitions[i].symbol == key
+                            && view.definitions[i].range == canonical.1
+                    }) {
+                        let first = view.by_symbol[&key];
+                        if first != id {
+                            let others = view
+                                .other_definition_sites
+                                .get_mut(&key)
+                                .ok_or(Error::InvalidFormat)?;
+                            let pos =
+                                others.iter().position(|&i| i == id).ok_or(Error::InvalidFormat)?;
+                            others[pos] = first;
+                            view.by_symbol.insert(key, id);
+                        }
+                    }
+                }
+            }
+        }
+        Ok(view)
     }
 
     fn candidate(&self, part: usize, (row, site): (u32, u32)) -> Result<Definition, Error> {
@@ -373,22 +375,21 @@ impl DiskDefinitionIndex {
         limit: usize,
         shadowed: &[String],
     ) -> Result<(SymbolIndex, usize), Error> {
+        let hidden: HashSet<_> = shadowed.iter().map(String::as_str).collect();
+        self.search_filtered(query, limit, |path| !hidden.contains(path))
+    }
+
+    pub fn search_filtered(
+        &self,
+        query: &str,
+        limit: usize,
+        mut include: impl FnMut(&str) -> bool,
+    ) -> Result<(SymbolIndex, usize), Error> {
         let mut view = SymbolIndex::default();
         if query.is_empty() {
             return Ok((view, 0));
         }
         let needle = query.to_lowercase();
-        let hidden: HashSet<_> = shadowed.iter().collect();
-        let mut hidden_count = 0;
-        for path in &hidden {
-            hidden_count += self
-                .outline(path)?
-                .iter()
-                .filter(|d| d.name.to_lowercase().contains(&needle))
-                .count();
-        }
-        // At most hidden_count candidates in any run can be shadowed.
-        let cap = limit.saturating_add(hidden_count);
         let mut ranks: [Vec<Vec<(u32, u32)>>; 3] =
             std::array::from_fn(|_| vec![Vec::new(); self.db.len()]);
         let mut total = 0usize;
@@ -402,7 +403,7 @@ impl DiskDefinitionIndex {
 
             let mut start = 0;
 
-            for &(end, row, site) in &names.sites {
+            for &(end, row, site, path) in &names.sites {
                 let name = names.folded.get(start..end as usize).ok_or(Error::InvalidFormat)?;
                 start = end as usize;
                 if !name.contains(&needle) {
@@ -415,14 +416,17 @@ impl DiskDefinitionIndex {
                 {
                     continue;
                 }
+                let path = names.paths.get(path as usize).ok_or(Error::InvalidFormat)?;
+                if !include(path) {
+                    continue;
+                }
                 total += 1;
                 let run = &mut ranks[crate::rank(name, &needle) as usize][part];
-                if run.len() < cap {
+                if run.len() < limit {
                     run.push((row, site));
                 }
             }
         }
-        let total = total.checked_sub(hidden_count).ok_or(Error::InvalidFormat)?;
         for runs in ranks {
             if view.definition_count() >= limit.min(total) {
                 break;
@@ -442,9 +446,7 @@ impl DiskDefinitionIndex {
                     .map(|(i, _)| i)
                     .ok_or(Error::InvalidFormat)?;
                 let (part, d, mut remaining) = heads.swap_remove(best);
-                if !hidden.contains(&d.path) {
-                    view.insert(d);
-                }
+                view.insert(d);
                 if let Some(id) = remaining.next() {
                     heads.push((part, self.candidate(part, id)?, remaining));
                 }

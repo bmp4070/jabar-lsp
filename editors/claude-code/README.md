@@ -16,6 +16,10 @@ export PATH="$PWD/target/release:$PATH"
 The plugin runs `jabar --shared` to reuse the workspace daemon started by
 a shell client or another Claude session. The first navigation request
 starts it if needed. Each client keeps its own unsaved edits.
+Source-only workspaces support workspace symbols and outlines. Use
+`jabar status` and `jabar coverage` from the same workspace to inspect
+indexing progress. See [hybrid indexing](../../docs/hybrid-indexing.md)
+for optional semantic navigation and strict CLI queries.
 
 Then, in Claude Code:
 

@@ -1,19 +1,19 @@
 # Using Jabar from Codex
 
 Codex can run Jabar as a shell command. One process owns the Java index for
-a Bazel workspace. Subsequent commands share its memory and return JSON on
+a Java workspace. Subsequent commands share its memory and return JSON on
 stdout. Errors go to stderr with a nonzero exit code.
 
 ## First query
 
 Build from the Jabar checkout on macOS or Linux. Make the binary available
-to the agent, then run a query in a workspace with existing SCIP shards.
+to the agent, then run a query in a Java workspace.
 
 ```sh
 cargo build --release --locked -p jabar-server
 export PATH="$PWD/target/release:$PATH"
-cd /path/to/bazel/workspace
-jabar symbol RetryPolicy
+cd /path/to/java/workspace
+jabar symbol RetryPolicy --extended
 jabar status
 ```
 
@@ -22,25 +22,26 @@ clients share startup, and the next lookup starts a replacement if the
 daemon exits. `status` and `stop` only address an existing daemon. Run
 `jabar --help` for the complete command syntax.
 
-Jabar walks upward to a Bazel workspace marker or `.jabar/index`. At a Git
-root without a marker it also checks immediate child directories for a
+Jabar walks upward to a Bazel workspace marker, `.jabar/index`, Maven or Gradle project, or Git root.
+At a Git root without a marker it also checks immediate child directories for a
 single workspace. Use `jabar --root DIR symbol RetryPolicy` to choose a
 workspace explicitly, especially if the checkout contains several.
 
 On a Bazel workspace, `jabar status` reports `indexBackend` as `sqlite`,
-`memory`, or `none`. Both loaded backends support the same queries. Jabar
+`memory`, `native` or `none`. Native syntax supports symbols and outlines. Jabar
 can use an existing memory snapshot during migration. Normal refreshes
 rebuild only the changed ranges of SCIP shards. Upgrading from the old definition-only cache
 requires a one-time rebuild. Check `shardsVerified` separately to see whether
-Jabar has reconciled the complete shard list, including new outputs. Source
-edits still require a new Bazel build for accurate positional lookups.
+Jabar has reconciled the complete shard list, including new outputs.
+For source edits, check `staleResultsSuppressed` and `freshness`. The
+[extended contract](hybrid-indexing.md) explains when strict queries fail.
 
 ### Suggested AGENTS.md entry
 
 ```md
 For Java navigation, use jabar symbol NAME to locate declarations and
 jabar definition FILE LINE COLUMN or jabar references FILE LINE COLUMN
---limit 20 to follow them. Copy zero-based UTF-16 positions directly from
+--extended --limit 20 to follow them. Copy zero-based UTF-16 positions directly from
 the JSON output. Continue references with --cursor when needed. Inspect
 jabar status on failure. Check source files and target coverage before
 concluding that a symbol is unused.
@@ -57,10 +58,11 @@ concluding that a symbol is unused.
 
 The first launcher selects the daemon's configuration. Run `jabar stop`
 before changing options or replacing the binary. Without explicit options,
-Jabar can reuse the target patterns and tool paths recorded for a matching
-default Bazel output tree. Cache validation still checks HEAD and the full
-key. Specify a custom output base explicitly. Automatic builds are off by
-default. If no index exists, generate the shards and restart the daemon.
+Jabar can reuse target patterns recorded for a matching default Bazel
+output tree. Executable paths come from initialization options or PATH.
+Cache validation checks HEAD and the full key. Specify a custom output base
+explicitly. Automatic builds are off by default. For a fresh checkout,
+use source navigation or schedule a build with `jabar reindex --target`.
 
 For manual control, `jabar start [OPTIONS.json]` prewarms the daemon.
 `jabar serve [OPTIONS.json]` runs in the foreground with no default idle

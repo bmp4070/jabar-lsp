@@ -36,7 +36,12 @@ struct Buffers {
 }
 
 impl Buffers {
-    fn update(&mut self, note: Notification, encoding: PositionEncoding) -> Result<()> {
+    fn update(
+        &mut self,
+        note: Notification,
+        encoding: PositionEncoding,
+        root: &Path,
+    ) -> Result<()> {
         match note.method.as_str() {
             "textDocument/didOpen" => {
                 let doc =
@@ -44,9 +49,15 @@ impl Buffers {
                         .text_document;
                 if let Ok(path) = uri::vfs_path(&doc.uri) {
                     if !path.as_real().is_some_and(|p| {
-                        std::fs::read_to_string(p.as_str()).is_ok_and(|text| text == doc.text)
+                        Path::new(p.as_str())
+                            .strip_prefix(root)
+                            .ok()
+                            .and_then(|p| paths::workspace::source(root, p.to_str()?))
+                            .is_some_and(|text| text == doc.text)
                     }) {
                         self.stale.insert(doc.uri);
+                    } else {
+                        self.stale.remove(&doc.uri);
                     }
                     self.documents.open(path, doc.version, doc.text);
                 }
@@ -170,7 +181,7 @@ pub fn run() -> Result<()> {
             }
             Message::Notification(note) if note.method == "exit" => break,
             Message::Notification(note) if !shutdown => {
-                if let Err(err) = buffers.update(note, encoding) {
+                if let Err(err) = buffers.update(note, encoding, &root) {
                     eprintln!("invalid notification: {err}");
                 }
             }

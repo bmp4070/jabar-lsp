@@ -1,0 +1,13 @@
+[package]
+name = "ristretto-eval"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100.1"
+publish = false
+
+[workspace]
+
+[dependencies]
+ristretto_compiler = "=0.37.0"
+tree-sitter = "=0.26.12"
+tree-sitter-java = "=0.23.5"

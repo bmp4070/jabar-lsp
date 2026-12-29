@@ -1,6 +1,6 @@
 [workspace]
 members = ["crates/*", "tools/*"]
-exclude = ["tools/disk-index-prototype"]
+exclude = ["tools/disk-index-prototype", "tools/ristretto-eval"]
 resolver = "3"
 
 [workspace.package]

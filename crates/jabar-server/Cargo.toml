@@ -13,7 +13,13 @@ doctest = false
 name = "jabar"
 path = "src/bin/main.rs"
 
+[features]
+native-semantic = ["dep:ristretto_compiler"]
+
 [dependencies]
+ristretto_compiler = { version = "=0.37.0", optional = true }
+ignore = "0.4.25"
+rusqlite.workspace = true
 paths.workspace = true
 vfs.workspace = true
 build-model.workspace = true
@@ -41,7 +47,6 @@ tempfile = "3.24.0"
 tempfile = "3.24.0"
 protobuf.workspace = true
 scip.workspace = true
-rusqlite.workspace = true
 
 [lints]
 workspace = true

@@ -491,7 +491,7 @@ fn the_workspace_root_is_picked_up() {
     let mut harness = Harness::start(Some("file:///repo/workspace"), utf8_client());
     let status = harness.status();
     assert_eq!(status["workspaceRoot"], json!("/repo/workspace"));
-    assert_eq!(status["buildGraphAvailable"], json!(true));
+    assert_eq!(status["buildGraphAvailable"], json!(false));
     harness.shutdown();
 }
 

@@ -1,18 +1,21 @@
 //! The language server: protocol shell, state, and request dispatch.
 //!
-//! Not yet implemented beyond the entry point. This crate will own the
-//! `GlobalState`/snapshot split and the event loop, following rust-analyzer's
-//! structure rather than an async runtime — salsa cancellation wants one
-//! synchronous writer and many snapshot readers.
+//! The event loop owns published generations. Workers perform discovery,
+//! indexing and cache writes and send their results back for publication.
 
+pub mod analysis;
 pub mod bench;
 pub mod capabilities;
 pub mod config;
 pub mod documents;
+mod freshness;
 pub mod handlers;
 mod index_cache;
 pub mod line_index;
+#[cfg(feature = "native-semantic")]
+mod semantic;
 pub mod server;
+mod source;
 pub mod uri;
 
 pub use crate::server::{Server, run_server};

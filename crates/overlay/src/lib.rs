@@ -31,7 +31,7 @@
 //! definition rather than per index.
 
 use symbol_index::{Definition, PositionEncoding, Range, SymbolKind};
-use tree_sitter::{Node, Parser};
+use tree_sitter::{InputEdit, Node, Parser, Point, Tree};
 
 /// Marks a symbol as parsed rather than indexed.
 ///
@@ -45,6 +45,7 @@ pub const OVERLAY_PREFIX: &str = "jabar-overlay";
 /// work per file.
 pub struct Overlay {
     parser: Parser,
+    active: Option<(String, String, Tree)>,
 }
 
 impl Default for Overlay {
@@ -59,7 +60,7 @@ impl Overlay {
         parser
             .set_language(&tree_sitter_java::LANGUAGE.into())
             .expect("the bundled Java grammar is compatible with the bundled tree-sitter");
-        Overlay { parser }
+        Overlay { parser, active: None }
     }
 
     /// Declarations in `text`, in source order.
@@ -71,7 +72,16 @@ impl Overlay {
     /// reason it is here: a file mid-edit is the normal case, and returning
     /// nothing for it would put us back where we started.
     pub fn parse(&mut self, path: &str, text: &str) -> Vec<Definition> {
-        let Some(tree) = self.parser.parse(text, None) else {
+        let old = self.active.take().and_then(|(old_path, old_text, mut tree)| {
+            if old_path != path {
+                return None;
+            }
+            if old_text != text {
+                tree.edit(&edit(&old_text, text));
+            }
+            Some(tree)
+        });
+        let Some(tree) = self.parser.parse(text, old.as_ref()) else {
             // Documented as only happening on timeout or cancellation, neither
             // of which is set here.
             tracing::warn!(path, "tree-sitter returned no tree");
@@ -79,8 +89,58 @@ impl Overlay {
         };
         let mut out = Vec::new();
         let mut scope: Vec<String> = Vec::new();
+        let root = tree.root_node();
+        let mut cursor = root.walk();
+        if let Some(package) =
+            root.named_children(&mut cursor).find(|n| n.kind() == "package_declaration")
+        {
+            let mut children = package.walk();
+            if let Some(name) = package
+                .named_children(&mut children)
+                .find(|n| matches!(n.kind(), "scoped_identifier" | "identifier"))
+            {
+                scope.push(text[name.byte_range()].to_owned());
+            }
+        }
+        drop(cursor);
         collect(tree.root_node(), text.as_bytes(), path, &mut scope, &mut out);
+        if text.len() <= 1024 * 1024 {
+            self.active = Some((path.to_owned(), text.to_owned(), tree));
+        }
         out
+    }
+}
+
+/// Collapse a batch of edits to one replacement, preserving UTF-8 boundaries.
+fn edit(before: &str, after: &str) -> InputEdit {
+    let mut start = before.bytes().zip(after.bytes()).take_while(|(a, b)| a == b).count();
+    while !before.is_char_boundary(start) || !after.is_char_boundary(start) {
+        start -= 1
+    }
+    let mut suffix = before[start..]
+        .bytes()
+        .rev()
+        .zip(after[start..].bytes().rev())
+        .take_while(|(a, b)| a == b)
+        .count();
+    while !before.is_char_boundary(before.len() - suffix)
+        || !after.is_char_boundary(after.len() - suffix)
+    {
+        suffix -= 1
+    }
+    let point = |s: &str| {
+        Point::new(
+            s.bytes().filter(|b| *b == b'\n').count(),
+            s.rsplit('\n').next().unwrap_or_default().len(),
+        )
+    };
+    InputEdit {
+        start_byte: start,
+        old_end_byte: before.len() - suffix,
+        new_end_byte: after.len() - suffix,
+        start_position: point(&before[..start]),
+        old_end_position: point(&before[..before.len() - suffix]),
+        new_end_position: point(&after[..after.len() - suffix]),
     }
 }
 
@@ -121,7 +181,9 @@ fn collect(
         "record_declaration" => Some(SymbolKind::Class),
         "method_declaration" => Some(SymbolKind::Method),
         "annotation_type_element_declaration" => Some(SymbolKind::Method),
-        "constructor_declaration" => Some(SymbolKind::Constructor),
+        "constructor_declaration" | "compact_constructor_declaration" => {
+            Some(SymbolKind::Constructor)
+        }
         "enum_constant" => Some(SymbolKind::Field),
         _ => None,
     };
@@ -168,18 +230,26 @@ fn definition(
     let qualified =
         if scope.is_empty() { name.clone() } else { format!("{}.{}", scope.join("."), name) };
 
+    let parameters = node.child_by_field_name("parameters").and_then(|n| n.utf8_text(src).ok());
+    let signature = parameters
+        .map(|args| {
+            let result =
+                node.child_by_field_name("type").and_then(|n| n.utf8_text(src).ok()).unwrap_or("");
+            format!("{result} {name}{args}").trim().to_owned()
+        })
+        .unwrap_or_default();
     Some(Definition {
-        symbol: format!("{OVERLAY_PREFIX} {path}#{qualified}"),
+        symbol: format!("{OVERLAY_PREFIX} {path}#{qualified}{}", parameters.unwrap_or_default()),
         name,
         kind,
         path: path.to_owned(),
         range: to_range(name_node),
         // tree-sitter counts columns in bytes.
         encoding: PositionEncoding::Utf8,
-        // Nothing below is knowable without resolution.
+        // Keep syntactic signatures separate from resolved relationships.
         implements: Vec::new(),
         documentation: Vec::new(),
-        signature: String::new(),
+        signature,
         enclosing: Some(to_range(declaration)),
     })
 }
@@ -264,7 +334,7 @@ mod tests {
         assert!(nested.symbol.ends_with("#Outer.Nested"), "symbol: {}", nested.symbol);
 
         let inner = defs.iter().find(|d| d.name == "inner").expect("the method");
-        assert!(inner.symbol.ends_with("#Outer.Nested.inner"), "symbol: {}", inner.symbol);
+        assert!(inner.symbol.ends_with("#Outer.Nested.inner()"), "symbol: {}", inner.symbol);
     }
 
     #[test]
@@ -316,6 +386,36 @@ mod tests {
     fn an_empty_or_nonsense_file_is_not_an_error() {
         assert!(parse("").is_empty());
         assert!(parse("\u{0}\u{1}not java at all").is_empty());
+    }
+
+    #[test]
+    fn native_identity_keeps_package_and_overloads_distinct() {
+        let defs = parse("package com.acme; class C { void call(int x) {} void call(long x) {} }");
+        assert!(defs[1].symbol.ends_with("#com.acme.C.call(int x)"));
+        assert_ne!(defs[1].symbol, defs[2].symbol);
+        assert_eq!(defs[2].signature, "void call(long x)");
+    }
+
+    #[test]
+    fn incremental_changes_match_a_full_parse() {
+        let mut parser = Overlay::new();
+        for source in [
+            "class A { void old() {} }",
+            "class A {\n void café() {} }",
+            "class A {\n void cafè() {} }",
+            "class A { void newName() {",
+            "class A {}",
+        ] {
+            let incremental = parser.parse("A.java", source);
+            let full = Overlay::new().parse("A.java", source);
+            assert_eq!(names(&incremental), names(&full));
+            assert!(
+                incremental
+                    .iter()
+                    .zip(full)
+                    .all(|(a, b)| a.range == b.range && a.enclosing == b.enclosing)
+            );
+        }
     }
 
     #[test]
