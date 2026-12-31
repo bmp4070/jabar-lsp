@@ -167,24 +167,6 @@ impl DiskDefinitionIndex {
         Ok(result)
     }
 
-    // Equal ranges are ordered by the first occurrence anywhere in the
-    // corpus, including earlier runs that do not contain this file.
-    fn first_seen(&self, symbol: &str) -> Result<(usize, u32), Error> {
-        for (i, db) in self.db.iter().enumerate() {
-            let ordinal: Option<u32> = db
-                .prepare_cached(
-                    "SELECT ordinal FROM definitions WHERE symbol=?1
-                 UNION ALL SELECT ordinal FROM navigation WHERE kind=?2 AND key=?1 LIMIT 1",
-                )?
-                .query_row(params![symbol, REFERENCES], |r| r.get(0))
-                .optional()?;
-            if let Some(id) = ordinal {
-                return Ok((i, id));
-            }
-        }
-        Err(Error::InvalidFormat)
-    }
-
     pub fn document_paths(&self) -> Result<Vec<String>, Error> {
         let mut paths = Vec::new();
         for db in &self.db {
@@ -214,22 +196,10 @@ impl DiskDefinitionIndex {
                 occurrences.push(occ);
             }
         }
-        if self.segments.is_some() {
-            occurrences.sort_by_key(|o| {
-                (o.range.start_line, o.range.start_col, o.range.end_line, o.range.end_col, o.symbol)
-            });
-            occurrences.dedup_by_key(|o| (o.range, o.symbol));
-            let mut order = std::collections::HashMap::new();
-            for group in occurrences.chunk_by_mut(|a, b| a.range == b.range).filter(|g| g.len() > 1)
-            {
-                for occ in group.iter() {
-                    if let std::collections::hash_map::Entry::Vacant(e) = order.entry(occ.symbol) {
-                        e.insert(self.first_seen(&view.symbol_names[occ.symbol as usize])?);
-                    }
-                }
-                group.sort_by_key(|o| order[&o.symbol]);
-            }
-        }
+        // Pieces and segments each hold part of a file, so the merged list is
+        // re-sorted. Equal ranges are resolved by occurrence roles at query
+        // time; their relative order is not meaningful and is not consulted.
+        crate::normalize_occurrences(&mut occurrences);
         view.occurrences.insert(path.to_owned(), occurrences);
         Ok(view)
     }

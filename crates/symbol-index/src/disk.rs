@@ -12,7 +12,9 @@ use std::io::Read;
 use std::path::Path;
 
 const APPLICATION_ID: i64 = 0x4a_42_52_44;
-const FORMAT_VERSION: i64 = 6;
+// 7: occurrences carry their SCIP roles, so equal-range selection is semantic
+// rather than a function of interning order.
+const FORMAT_VERSION: i64 = 7;
 pub const PIECES: usize = 16;
 const _: () = assert!(PIECES > 0 && PIECES <= u16::BITS as usize);
 
@@ -52,6 +54,13 @@ pub struct DefinitionSite {
     pub path: String,
     pub range: Range,
     pub encoding: PositionEncoding,
+}
+/// [`crate::SymbolResolution`] detached from the view it was computed in.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OwnedResolution {
+    pub selected: Option<String>,
+    pub candidates: Vec<String>,
+    pub reason: crate::ResolutionReason,
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PieceMetadata {
@@ -138,7 +147,7 @@ fn packed_file(
             symbols.push(name.clone());
             id
         };
-        packed.push(Occurrence { range: o.range, symbol: local });
+        packed.push(Occurrence { range: o.range, symbol: local, roles: o.roles });
     }
     encode(&PackedFile { symbols, occurrences: packed })
 }
@@ -506,6 +515,16 @@ impl DiskDefinitionIndex {
     }
     pub fn symbol_at(&self, path: &str, line: u32, col: u32) -> Result<Option<String>, Error> {
         Ok(self.file_view(path)?.symbol_at(path, line, col).map(str::to_owned))
+    }
+    /// The same deterministic resolution as [`SymbolIndex::resolve_at`], owned.
+    pub fn resolve_at(&self, path: &str, line: u32, col: u32) -> Result<OwnedResolution, Error> {
+        let view = self.file_view(path)?;
+        let resolved = view.resolve_at(path, line, col);
+        Ok(OwnedResolution {
+            selected: resolved.selected.map(str::to_owned),
+            candidates: resolved.candidates.into_iter().map(str::to_owned).collect(),
+            reason: resolved.reason,
+        })
     }
     pub fn definition_sites(&self, symbol: &str) -> Result<Vec<DefinitionSite>, Error> {
         Ok(self

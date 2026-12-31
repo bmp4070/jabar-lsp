@@ -22,9 +22,9 @@ use symbol_index::{ShardMetadata, SymbolIndex};
 use crate::config::Config;
 
 // Rebuild older snapshots, which could silently omit typed-range occurrences.
-const VERSION: u32 = 4;
+const VERSION: u32 = 5;
 // Partitioned definition generations are incompatible with earlier formats.
-const DEFINITION_VERSION: u32 = 9;
+const DEFINITION_VERSION: u32 = 10;
 const MAGIC: &[u8; 8] = b"JABARIDX";
 static NEXT_GENERATION: AtomicU64 = AtomicU64::new(0);
 
@@ -1033,11 +1033,14 @@ mod tests {
         write(&second, &unchanged_file, &["B", "A"]);
         let key = CacheKey::new(temp.path(), &dir, &Config::default()).unwrap();
         let old = SymbolIndex::load_validated(&dir).unwrap();
-        assert_eq!(old.index.symbol_at(&unchanged_file, 0, 1), Some("A"));
+        // Two unrelated symbols at one range are ambiguous whatever order they
+        // were interned in; nothing is picked by position.
+        assert_eq!(old.index.symbol_at(&unchanged_file, 0, 1), None);
+        assert!(old.index.resolve_at(&unchanged_file, 0, 1).is_ambiguous());
         store_definitions(temp.path(), &dir, &key, &old.shards, &old.index, || true).unwrap();
         write(&first, early_file, &["LongSymbolC"]);
         let new = SymbolIndex::load_validated(&dir).unwrap();
-        assert_eq!(new.index.symbol_at(&unchanged_file, 0, 1), Some("B"));
+        assert_eq!(new.index.symbol_at(&unchanged_file, 0, 1), None);
         let mask = symbol_index::disk::affected_shard_buckets(
             old.index.shard_footprints().unwrap(),
             new.index.shard_footprints().unwrap(),
@@ -1052,7 +1055,9 @@ mod tests {
         .unwrap();
         assert_eq!(manifest.build_stats.unwrap().reused_pieces, 0);
         let reader = load_definitions(temp.path(), &dir, &key).unwrap().unwrap();
-        assert_eq!(reader.index.symbol_at(&unchanged_file, 0, 1).unwrap().as_deref(), Some("B"));
+        let resolved = reader.index.resolve_at(&unchanged_file, 0, 1).unwrap();
+        assert_eq!(resolved.selected, None);
+        assert_eq!(resolved.candidates, ["A", "B"]);
     }
 
     #[test]

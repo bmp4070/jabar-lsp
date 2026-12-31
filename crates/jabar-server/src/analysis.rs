@@ -48,6 +48,16 @@ pub enum QueryStatus {
     Stale,
     Unsupported,
     RequirementsUnsatisfied,
+    /// Several symbols occupy the requested source range and nothing in the
+    /// index tells them apart. No symbol is selected; see `candidates`.
+    Ambiguous,
+}
+
+/// One symbol that could be meant at an ambiguous position.
+#[derive(Serialize)]
+pub struct Candidate {
+    pub kind: &'static str,
+    pub name: String,
 }
 
 #[derive(Serialize)]
@@ -76,6 +86,9 @@ pub struct QueryResult {
     pub next_cursor: Option<String>,
     pub warnings: Vec<String>,
     pub stale_results_suppressed: usize,
+    /// Present only for `status: "ambiguous"`.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub candidates: Vec<Candidate>,
     pub results: Vec<Value>,
 }
 
@@ -110,6 +123,7 @@ impl QueryResult {
             next_cursor: None,
             warnings: vec![],
             stale_results_suppressed: 0,
+            candidates: vec![],
             results: vec![],
         }
     }
@@ -156,6 +170,20 @@ impl QueryResult {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn ambiguity_serialises_candidates_and_no_symbol() {
+        let mut result = QueryResult::new("1".into());
+        result.status = QueryStatus::Ambiguous;
+        result.candidates.push(Candidate { kind: "field", name: "x".into() });
+        let json = serde_json::to_value(&result).unwrap();
+        assert_eq!(json["status"], "ambiguous");
+        assert!(json["symbol"].is_null());
+        assert_eq!(json["candidates"][0]["name"], "x");
+        // Other statuses do not grow the field.
+        let plain = serde_json::to_value(QueryResult::new("1".into())).unwrap();
+        assert!(plain.get("candidates").is_none());
+    }
+
     #[test]
     fn unknown_evidence_cannot_satisfy_strict_queries() {
         let mut result = QueryResult::new("1".into());

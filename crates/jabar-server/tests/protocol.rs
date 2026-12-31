@@ -583,3 +583,81 @@ fn reference_pages_preserve_ranking_and_expire_on_reload() {
     assert_eq!(harness.expect_err(id).code, lsp_server::ErrorCode::ContentModified as i32);
     harness.shutdown();
 }
+
+#[test]
+fn colocated_class_and_constructor_resolve_to_the_class_and_unrelated_collisions_are_ambiguous() {
+    const PAY: &str = "semanticdb maven . . com/acme/pay/";
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path().join(".jabar/index");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::create_dir_all(temp.path().join("src")).unwrap();
+    std::fs::write(temp.path().join("src/Pay.java"), "class PaymentService {\n  int amount;\n}\n")
+        .unwrap();
+    let class = format!("{PAY}PaymentService#");
+    let ctor = format!("{PAY}PaymentService#`<init>`().");
+    let field = format!("{PAY}PaymentService#amount.");
+    let accessor = format!("{PAY}PaymentService#amount().");
+    let mut doc = scip::types::Document::new();
+    doc.relative_path = "src/Pay.java".to_owned();
+    doc.language = "java".to_owned();
+    // The constructor is listed first, which used to decide the answer.
+    for (symbol, range) in
+        [(&ctor, [0, 6, 20]), (&class, [0, 6, 20]), (&accessor, [1, 6, 12]), (&field, [1, 6, 12])]
+    {
+        let mut o = scip::types::Occurrence::new();
+        o.symbol = symbol.clone();
+        o.range = range.to_vec();
+        o.symbol_roles = scip::types::SymbolRole::Definition as i32;
+        doc.occurrences.push(o);
+        let mut info = scip::types::SymbolInformation::new();
+        info.symbol = symbol.clone();
+        info.display_name =
+            if symbol.contains("amount") { "amount" } else { "PaymentService" }.into();
+        doc.symbols.push(info);
+    }
+    let mut shard = scip::types::Index::new();
+    shard.documents.push(doc);
+    std::fs::write(dir.join("pay.scip"), shard.write_to_bytes().unwrap()).unwrap();
+
+    let root = lsp_types::Url::from_directory_path(temp.path()).unwrap();
+    let mut harness = Harness::start(Some(root.as_str()), default_client());
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while harness.status()["indexLoaded"] != true {
+        assert!(Instant::now() < deadline);
+        thread::sleep(Duration::from_millis(10));
+    }
+    let uri = root.join("src/Pay.java").unwrap();
+    let at = |line: u32, character: u32| {
+        json!({
+            "operation": "definition",
+            "textDocument": {"uri": uri},
+            "position": {"line": line, "character": character},
+        })
+    };
+    // Standard definition at the class name lands on the class, and the
+    // extended answer is not flagged ambiguous.
+    let id = harness.send_request("textDocument/definition", at(0, 8));
+    let standard = harness.expect_ok(id);
+    assert_eq!(standard["range"]["start"]["line"], 0, "{standard}");
+    let id = harness.send_request("jabar/query", at(0, 8));
+    let extended = harness.expect_ok(id);
+    assert_ne!(extended["status"], "ambiguous", "{extended}");
+
+    // A field and its accessor share one range: nothing is picked.
+    let id = harness.send_request("jabar/query", at(1, 8));
+    let ambiguous = harness.expect_ok(id);
+    assert_eq!(ambiguous["status"], "ambiguous", "{ambiguous}");
+    assert!(ambiguous["symbol"].is_null());
+    assert_eq!(ambiguous["candidates"].as_array().unwrap().len(), 2);
+    assert!(ambiguous["warnings"][0].as_str().unwrap().contains("Multiple symbols"));
+    for operation in ["hover", "references", "implementation"] {
+        let mut params = at(1, 8);
+        params["operation"] = json!(operation);
+        params["context"] = json!({"includeDeclaration": true});
+        let id = harness.send_request("jabar/query", params);
+        let answer = harness.expect_ok(id);
+        assert_eq!(answer["status"], "ambiguous", "{operation}: {answer}");
+        assert_eq!(answer["results"].as_array().map(Vec::len), Some(0));
+    }
+    harness.shutdown();
+}

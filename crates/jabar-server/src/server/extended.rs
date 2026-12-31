@@ -122,6 +122,19 @@ fn parse_cursor(keys: &RandomState, key: u64, token: &str) -> Option<usize> {
     (cursor(keys, key, offset) == token).then_some(offset)
 }
 
+fn kind_label(kind: symbol_index::SymbolKind) -> &'static str {
+    use symbol_index::SymbolKind as K;
+    match kind {
+        K::Class => "class",
+        K::Interface => "interface",
+        K::Enum => "enum",
+        K::Method => "method",
+        K::Constructor => "constructor",
+        K::Field => "field",
+        K::Other => "other",
+    }
+}
+
 fn expired() -> Value {
     json!({"status":"cursor_expired","retryable":true,"message":"The query or index changed. Restart without a cursor."})
 }
@@ -273,6 +286,9 @@ impl Server {
             };
             return Ok(());
         }
+        if self.report_ambiguity(op, &params, answer)? {
+            return Ok(());
+        }
         if let Some(operation) = op.semantic()
             && self.try_semantic(operation, &params, page, answer)?
         {
@@ -299,6 +315,70 @@ impl Server {
             }
         }
         Ok(())
+    }
+
+    /// Answers `ambiguous` when several symbols occupy the requested range.
+    ///
+    /// Positional queries otherwise return an empty answer for such a position,
+    /// which reads as "no match". Only compiler-indexed symbols can compete
+    /// like this, so nothing is probed without one.
+    fn report_ambiguity(
+        &self,
+        op: Operation,
+        params: &Value,
+        answer: &mut QueryResult,
+    ) -> Result<bool, RequestError> {
+        let positional = matches!(
+            op,
+            Operation::Definition
+                | Operation::Hover
+                | Operation::Implementation
+                | Operation::References
+                | Operation::Callers
+                | Operation::Callees
+        );
+        if !positional
+            || params.get("position").is_none()
+            || self.index.is_none() && self.sqlite.is_none()
+        {
+            return Ok(false);
+        }
+        let Ok(doc) =
+            serde_json::from_value::<lsp_types::TextDocumentPositionParams>(params.clone())
+        else {
+            return Ok(false);
+        };
+        let Some((root, relative)) = self.resolve_query(&doc.text_document.uri) else {
+            return Ok(false);
+        };
+        // A changed file is reported by the ordinary path as stale; resolving
+        // its old coordinates here would only add a second, misleading answer.
+        if !self.current_location(&doc.text_document.uri) {
+            return Ok(false);
+        }
+        let position =
+            crate::line_index::LinePosition::new(doc.position.line, doc.position.character);
+        let read = file_reader(&self.documents, root);
+        let view = self.position_view(
+            &relative,
+            position,
+            &read,
+            symbol_index::disk::Query::Declarations,
+        )?;
+        let Some(found) =
+            handlers::ambiguous_candidates(&view, &relative, position, self.encoding, &read)
+        else {
+            return Ok(false);
+        };
+        answer.status = QueryStatus::Ambiguous;
+        answer.backends.push(BackendKind::Scip);
+        answer.resolution = ResolutionKind::CompilerIndexed;
+        answer.candidates = found
+            .into_iter()
+            .map(|c| crate::analysis::Candidate { kind: kind_label(c.kind), name: c.name })
+            .collect();
+        answer.warnings.push("Multiple symbols occupy the requested source range".into());
+        Ok(true)
     }
 
     fn declarations(

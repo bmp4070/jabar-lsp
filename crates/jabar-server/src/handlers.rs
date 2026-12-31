@@ -289,14 +289,20 @@ pub fn goto_definition(
     read_file: &impl Fn(&str) -> Option<String>,
 ) -> Option<Located> {
     let cache = SourceCache::new(read_file);
-    let symbol = symbol_under_cursor(index, relative_path, position, client_encoding, &cache)?;
-    let locations = index
-        .definition_sites(&symbol)
-        .into_iter()
-        .filter_map(|def| {
+    let resolved = resolve_cursor(index, relative_path, position, client_encoding, &cache)?;
+    // An ambiguous position answers with every candidate's declaration, in
+    // symbol order, rather than guessing one. A plain LSP client receives a
+    // `Location[]`; the extended API reports the ambiguity itself.
+    let (symbol, symbols) = match resolved.selected {
+        Some(symbol) => (symbol.clone(), vec![symbol]),
+        None => (String::new(), resolved.candidates),
+    };
+    let mut locations = Vec::new();
+    for symbol in &symbols {
+        locations.extend(index.definition_sites(symbol).into_iter().filter_map(|def| {
             to_location(&def.path, def.range, def.encoding, workspace_root, client_encoding, &cache)
-        })
-        .collect::<Vec<_>>();
+        }));
+    }
     (!locations.is_empty()).then_some(Located { locations, symbol })
 }
 
@@ -310,14 +316,19 @@ pub fn disk_view(
     query: symbol_index::disk::Query,
 ) -> Result<SymbolIndex, symbol_index::disk::Error> {
     let mut view = disk.file_view(relative_path)?;
-    if let Some(symbol) = symbol_under_cursor(
-        &view,
-        relative_path,
-        position,
-        client_encoding,
-        &SourceCache::new(read_file),
-    ) {
-        disk.load_symbol(&mut view, &symbol, query)?;
+    let cache = SourceCache::new(read_file);
+    if let Some(resolved) = resolve_cursor(&view, relative_path, position, client_encoding, &cache)
+    {
+        match resolved.selected {
+            Some(symbol) => disk.load_symbol(&mut view, &symbol, query)?,
+            // Ambiguity needs only declarations: they name the candidates and
+            // let definition answer with all of them.
+            None => {
+                for symbol in &resolved.candidates {
+                    disk.load_symbol(&mut view, symbol, symbol_index::disk::Query::Declarations)?;
+                }
+            }
+        }
     }
     Ok(view)
 }
@@ -451,14 +462,22 @@ impl ReferenceResults {
     }
 }
 
-/// The SCIP symbol under a client-supplied cursor position.
-fn symbol_under_cursor(
+/// How a client-supplied cursor position resolved, with the losers kept.
+pub(crate) struct CursorResolution {
+    pub selected: Option<String>,
+    /// Every symbol at the winning range when selection was not unique.
+    pub candidates: Vec<String>,
+    pub reason: symbol_index::ResolutionReason,
+}
+
+/// Resolves the symbols under a client-supplied cursor position.
+fn resolve_cursor(
     index: &SymbolIndex,
     relative_path: &str,
     position: LinePosition,
     client_encoding: ClientEncoding,
     cache: &SourceCache<'_>,
-) -> Option<String> {
+) -> Option<CursorResolution> {
     // The index stores UTF-16 columns. A UTF-8 client's column is a byte
     // offset, and converting needs the file's text.
     let col = if client_encoding == ClientEncoding::Utf16 {
@@ -470,7 +489,64 @@ fn symbol_under_cursor(
             Some(line_index.position(offset, ClientEncoding::Utf16).character)
         })?
     };
-    index.symbol_at(relative_path, position.line, col).map(str::to_owned)
+    let resolved = index.resolve_at(relative_path, position.line, col);
+    Some(CursorResolution {
+        selected: resolved.selected.map(str::to_owned),
+        candidates: resolved.candidates.into_iter().map(str::to_owned).collect(),
+        reason: resolved.reason,
+    })
+}
+
+/// The one SCIP symbol under a cursor, or `None` when there is none or the
+/// position is ambiguous. Every positional query resolves through this, so
+/// definition, references, hover, implementation and call hierarchy cannot
+/// disagree about what the cursor is on.
+fn symbol_under_cursor(
+    index: &SymbolIndex,
+    relative_path: &str,
+    position: LinePosition,
+    client_encoding: ClientEncoding,
+    cache: &SourceCache<'_>,
+) -> Option<String> {
+    resolve_cursor(index, relative_path, position, client_encoding, cache)?.selected
+}
+
+/// A symbol that could be meant at an ambiguous position.
+pub(crate) struct AmbiguousCandidate {
+    pub kind: SymbolKind,
+    pub name: String,
+}
+
+/// The symbols competing at a cursor that cannot be resolved to one of them.
+///
+/// `None` unless the position is genuinely ambiguous. `index` needs the
+/// candidates' declarations for names and kinds; without them the symbol
+/// string alone supplies both.
+pub(crate) fn ambiguous_candidates(
+    index: &SymbolIndex,
+    relative_path: &str,
+    position: LinePosition,
+    client_encoding: ClientEncoding,
+    read_file: &impl Fn(&str) -> Option<String>,
+) -> Option<Vec<AmbiguousCandidate>> {
+    let cache = SourceCache::new(read_file);
+    let resolved = resolve_cursor(index, relative_path, position, client_encoding, &cache)?;
+    if resolved.reason != symbol_index::ResolutionReason::Ambiguous {
+        return None;
+    }
+    Some(
+        resolved
+            .candidates
+            .iter()
+            .map(|symbol| match index.definition(symbol) {
+                Some(def) => AmbiguousCandidate { kind: def.kind, name: def.name.clone() },
+                None => AmbiguousCandidate {
+                    kind: symbol_index::symbol_kind_of(symbol),
+                    name: symbol_index::short_name_of(symbol),
+                },
+            })
+            .collect(),
+    )
 }
 
 fn to_location(
@@ -1219,5 +1295,153 @@ mod tests {
         )
         .unwrap();
         assert_eq!(definitions.locations.len(), 2);
+    }
+
+    const PAY: &str = "semanticdb maven . . com/acme/pay/";
+
+    /// A class whose implicit constructor shares the class-name range, plus a
+    /// record-like type whose field and accessor collide.
+    fn colocated_index(constructor_first: bool) -> SymbolIndex {
+        let class = format!("{PAY}PaymentService#");
+        let ctor = format!("{PAY}PaymentService#`<init>`().");
+        let field = format!("{PAY}Receipt#amount.");
+        let accessor = format!("{PAY}Receipt#amount().");
+        let mut index = SymbolIndex::default();
+        for (symbol, kind, name, line, start, end) in [
+            (&class, SymbolKind::Class, "PaymentService", 0, 6, 20),
+            (&ctor, SymbolKind::Constructor, "PaymentService", 0, 6, 20),
+            (&field, SymbolKind::Field, "amount", 3, 4, 10),
+            (&accessor, SymbolKind::Method, "amount", 3, 4, 10),
+        ] {
+            let mut d = definition("src/Defs.java", name, line, start, end);
+            d.symbol = symbol.clone();
+            d.kind = kind;
+            d.signature = match kind {
+                SymbolKind::Class => format!("public class {name}"),
+                SymbolKind::Constructor => format!("{name}()"),
+                _ => format!("int {name}"),
+            };
+            index.insert(d);
+        }
+        let mut shard = scip::types::Index::new();
+        let mut defs = scip::types::Document::new();
+        defs.relative_path = "src/Defs.java".to_owned();
+        let mut declared: Vec<(&String, [i32; 3])> = vec![
+            (&class, [0, 6, 20]),
+            (&ctor, [0, 6, 20]),
+            (&field, [3, 4, 10]),
+            (&accessor, [3, 4, 10]),
+        ];
+        if constructor_first {
+            declared.swap(0, 1);
+        }
+        for (symbol, range) in declared {
+            let mut o = scip::types::Occurrence::new();
+            o.symbol = symbol.clone();
+            o.range = range.to_vec();
+            o.symbol_roles = scip::types::SymbolRole::Definition as i32;
+            defs.occurrences.push(o);
+        }
+        shard.documents.push(defs);
+        let mut user = scip::types::Document::new();
+        user.relative_path = "src/Use.java".to_owned();
+        for (symbol, range) in [(&class, [2, 8, 22]), (&class, [4, 4, 18])] {
+            let mut o = scip::types::Occurrence::new();
+            o.symbol = symbol.clone();
+            o.range = range.to_vec();
+            user.occurrences.push(o);
+        }
+        shard.documents.push(user);
+        assert!(index.add_shard(&shard.write_to_bytes().unwrap(), "pay.scip"));
+        index
+    }
+
+    #[test]
+    fn every_positional_handler_agrees_on_the_class_at_its_name() {
+        for constructor_first in [false, true] {
+            let index = colocated_index(constructor_first);
+            let at = LinePosition::new(0, 10);
+            let read =
+                |_: &str| Some("public class PaymentService {}\n\n\n    int amount;\n".to_owned());
+            let definitions =
+                goto_definition(&index, "src/Defs.java", at, &root(), ClientEncoding::Utf16, &read)
+                    .unwrap();
+            assert_eq!(definitions.symbol, format!("{PAY}PaymentService#"));
+            let references = find_references(
+                &index,
+                "src/Defs.java",
+                at,
+                true,
+                &root(),
+                ClientEncoding::Utf16,
+                &read,
+            )
+            .unwrap();
+            // The declaration plus the two uses of the class; the constructor
+            // is a different symbol and contributes nothing here.
+            assert_eq!(references.total, 3, "constructor_first={constructor_first}");
+            let hovered = hover(&index, "src/Defs.java", at, ClientEncoding::Utf16, &read).unwrap();
+            let lsp_types::HoverContents::Markup(markup) = hovered.contents else { panic!() };
+            assert!(markup.value.contains("public class PaymentService"), "{}", markup.value);
+            let item = prepare_call_hierarchy(
+                &index,
+                "src/Defs.java",
+                at,
+                &root(),
+                ClientEncoding::Utf16,
+                &read,
+            );
+            assert!(item.is_none_or(|i| i.name == "PaymentService"));
+            assert!(
+                ambiguous_candidates(&index, "src/Defs.java", at, ClientEncoding::Utf16, &read)
+                    .is_none()
+            );
+        }
+    }
+
+    #[test]
+    fn an_unrelated_collision_is_reported_not_guessed() {
+        for constructor_first in [false, true] {
+            let index = colocated_index(constructor_first);
+            let at = LinePosition::new(3, 5);
+            let read = |_: &str| None;
+            let found =
+                ambiguous_candidates(&index, "src/Defs.java", at, ClientEncoding::Utf16, &read)
+                    .expect("field and accessor collide");
+            let names: Vec<_> = found.iter().map(|c| (c.kind, c.name.as_str())).collect();
+            assert_eq!(names.len(), 2);
+            assert!(names.iter().all(|(_, n)| *n == "amount"));
+            // No single symbol is chosen: hover, references and call hierarchy
+            // decline, while definition offers every candidate's declaration.
+            assert!(hover(&index, "src/Defs.java", at, ClientEncoding::Utf16, &read).is_none());
+            assert!(
+                find_references(
+                    &index,
+                    "src/Defs.java",
+                    at,
+                    true,
+                    &root(),
+                    ClientEncoding::Utf16,
+                    &read
+                )
+                .is_none()
+            );
+            assert!(
+                prepare_call_hierarchy(
+                    &index,
+                    "src/Defs.java",
+                    at,
+                    &root(),
+                    ClientEncoding::Utf16,
+                    &read
+                )
+                .is_none()
+            );
+            let definitions =
+                goto_definition(&index, "src/Defs.java", at, &root(), ClientEncoding::Utf16, &read)
+                    .unwrap();
+            assert_eq!(definitions.locations.len(), 2);
+            assert!(definitions.symbol.is_empty());
+        }
     }
 }
