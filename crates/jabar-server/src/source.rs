@@ -2,7 +2,7 @@
 use crate::config::NativeConfig;
 use anyhow::{Context, Result};
 use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, TryRecvError};
-use ignore::{WalkBuilder, overrides::OverrideBuilder};
+use ignore::{IncrementalIgnore, WalkBuilder, overrides::OverrideBuilder};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
@@ -52,6 +52,10 @@ pub struct SourceIndex {
     pub semantic: crate::semantic::Snapshot,
 }
 
+fn is_java(path: &Path) -> bool {
+    path.extension().is_some_and(|ext| ext == "java")
+}
+
 fn excluded_dir(name: &std::ffi::OsStr, explicit: bool) -> bool {
     let name = name.to_string_lossy();
     matches!(name.as_ref(), ".git" | ".jabar" | "node_modules")
@@ -88,10 +92,7 @@ fn walk(
         })
         .build()
         .filter_map(|entry| match entry {
-            Ok(e)
-                if e.file_type().is_some_and(|t| t.is_file())
-                    && e.path().extension().is_some_and(|ext| ext == "java") =>
-            {
+            Ok(e) if e.file_type().is_some_and(|t| t.is_file()) && is_java(e.path()) => {
                 Some(Ok(e.into_path()))
             }
             Err(e) => Some(Err(e)),
@@ -118,6 +119,46 @@ impl Changes {
         let entry = self.paths.entry(path).or_insert(kind);
         *entry = (*entry).max(kind);
     }
+}
+
+enum PathUpdate {
+    ReadFile,
+    RemoveFile,
+    Tree { selected: bool },
+}
+
+fn classify_path(
+    root: &Path,
+    explicit: bool,
+    matcher: &mut IncrementalIgnore,
+    path: &Path,
+    kind: PathChange,
+) -> Option<PathUpdate> {
+    let relative = path.strip_prefix(root).ok()?;
+    if !paths::workspace::relative(relative)
+        || relative.parent().is_some_and(|dir| {
+            dir.components().any(|part| excluded_dir(part.as_os_str(), explicit))
+        })
+    {
+        return None;
+    }
+    let file_type = paths::workspace::checked_path(root, relative)
+        .and_then(|path| path.symlink_metadata())
+        .ok()
+        .map(|meta| meta.file_type());
+    if file_type.is_some_and(|t| t.is_dir()) || kind == PathChange::Tree && file_type.is_none() {
+        let selected = file_type.is_some_and(|t| t.is_dir())
+            && !relative.file_name().is_some_and(|name| excluded_dir(name, explicit))
+            && !matcher.matched(relative, true).is_ignore();
+        return Some(PathUpdate::Tree { selected });
+    }
+    is_java(path).then(|| {
+        if file_type.is_some_and(|t| t.is_file()) && !matcher.matched(relative, false).is_ignore() {
+            PathUpdate::ReadFile
+        } else {
+            PathUpdate::RemoveFile
+        }
+    })
 }
 
 struct Input {
@@ -427,38 +468,20 @@ impl Writer {
         let mut pending: Vec<_> = changes.paths.into_iter().collect();
         pending.sort_unstable_by_key(|(_, kind)| *kind != PathChange::Priority);
         for (path, kind) in pending {
-            let Ok(relative) = path.strip_prefix(&self.root) else { continue };
-            if relative.as_os_str().is_empty() {
+            if path == self.root {
                 audit.request();
                 continue;
             }
-            if !paths::workspace::relative(relative)
-                || relative.parent().is_some_and(|dir| {
-                    dir.components().any(|part| excluded_dir(part.as_os_str(), explicit))
-                })
-            {
-                continue;
-            }
-            let file_type = paths::workspace::checked_path(&self.root, relative)
-                .and_then(|p| p.symlink_metadata())
-                .ok()
-                .map(|meta| meta.file_type());
-            if file_type.is_some_and(|t| t.is_dir())
-                || kind == PathChange::Tree && file_type.is_none()
-            {
-                let selected = file_type.is_some_and(|t| t.is_dir())
-                    && !relative.file_name().is_some_and(|name| excluded_dir(name, explicit))
-                    && !matcher.matched(relative, true).is_ignore();
-                trees.insert(path.clone(), selected);
-            }
-            if path.extension().is_some_and(|ext| ext == "java") {
-                if file_type.is_some_and(|t| t.is_file())
-                    && !matcher.matched(relative, false).is_ignore()
-                {
-                    files.push(path);
-                } else {
-                    removed.push(path);
+            match classify_path(&self.root, explicit, &mut matcher, &path, kind) {
+                Some(PathUpdate::ReadFile) => files.push(path),
+                Some(PathUpdate::RemoveFile) => removed.push(path),
+                Some(PathUpdate::Tree { selected }) => {
+                    if is_java(&path) {
+                        removed.push(path.clone());
+                    }
+                    trees.insert(path, selected);
                 }
+                None => {}
             }
         }
         let (first, rest) = files.split_at(files.len().min(BATCH));
@@ -848,9 +871,10 @@ mod tests {
         let temp_file = dir.join("editor.tmp");
         std::fs::write(&temp_file, "\nclass SavedVersion {}").unwrap();
         std::fs::rename(&temp_file, &file).unwrap();
-        until(|| indexed_path(&index, "SavedVersion").is_some());
+        until(|| {
+            index.progress().revision > revision && indexed_path(&index, "SavedVersion").is_some()
+        });
         assert!(indexed_path(&index, "FirstVersion").is_none());
-        assert!(index.progress().revision > revision);
 
         let destination = root.join("moved");
         std::fs::rename(&dir, &destination).unwrap();
@@ -858,8 +882,12 @@ mod tests {
         std::fs::rename(destination.join("A.java"), root.join("B.java")).unwrap();
         until(|| indexed_path(&index, "SavedVersion") == Some(PathBuf::from("B.java")));
         std::fs::remove_file(root.join("B.java")).unwrap();
-        until(|| indexed_path(&index, "SavedVersion").is_none() && index.progress().indexed == 0);
-        assert_eq!(index.progress().discovered, 0);
+        until(|| {
+            let progress = index.progress();
+            progress.indexed == 0
+                && progress.discovered == 0
+                && indexed_path(&index, "SavedVersion").is_none()
+        });
         assert!(!index.progress().scanning);
     }
 

@@ -458,6 +458,7 @@ fn native_semantics_resolve_cross_file_edits() {
     let root = tempfile::tempdir().unwrap();
     let src = root.path().join("src");
     std::fs::create_dir(&src).unwrap();
+    std::fs::write(src.join("MODULE.bazel"), "").unwrap();
     std::fs::write(
         src.join("Target.java"),
         "class Target { static void call() {} static void unused() {} }",
