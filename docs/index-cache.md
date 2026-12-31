@@ -252,3 +252,12 @@ loader supported SCIP's typed occurrence and enclosing ranges, which scip-java
 now prefers typed ranges and falls back to legacy packed ranges; a rejected
 snapshot is rebuilt from the original shards. The v2 measurements above remain
 historical and have not been rerun for v4.
+
+## Format versions and compiler input records
+
+The SQLite definition format is version 7, and the snapshot and definition
+cache versions are 5 and 10. Existing caches rebuild once. Occurrence roles
+are stored so same-range selection is deterministic across backends.
+`observations-v1.sqlite` gains `compiler_inputs_v1` and
+`compiler_input_scans_v1`, written with the first observation of a shard
+generation in the same transaction.
