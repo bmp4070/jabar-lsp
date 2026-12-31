@@ -8,6 +8,7 @@
 //! ignored, and a handler that panics does not take the session down.
 
 mod daemon;
+pub use daemon::DaemonRoute;
 mod extended;
 mod symbols;
 use std::hash::{BuildHasher as _, RandomState};
@@ -2032,10 +2033,9 @@ impl Server {
             return Ok(json!({"scheduled":true,"target":target}));
         }
         if let Some(file) = params["file"].as_str() {
-            let root = self.workspace_root.as_ref().ok_or_else(|| self.index_not_ready())?;
             if let Some(source) = &self.source {
                 source
-                    .prioritize(Path::new(root.as_str()), file)
+                    .prioritize(file)
                     .map_err(|err| RequestError::new(ErrorCode::InvalidParams, err.to_string()))?;
             } else if self.config.index.mode != Mode::Scip
                 && paths::workspace::relative(Path::new(file))
@@ -3048,7 +3048,7 @@ impl Server {
 
     /// Records the refusal and builds the error the client sees.
     fn refuse(&self, guard: &mut telemetry::InFlight<'_>, uri: &lsp_types::Url) -> RequestError {
-        if !self.has_index() {
+        if !self.has_index() && !self.direct_outline() {
             guard.mark_failed(telemetry::Failure::IndexUnavailable);
             self.index_not_ready()
         } else {
@@ -3429,6 +3429,18 @@ mod startup_cache_tests {
         let (connection, _client) = Connection::memory();
         let root = AbsPathBuf::try_from(root.to_str().expect("UTF-8 test path")).unwrap();
         Server::new(connection.sender, PositionEncoding::Utf16, Some(root))
+    }
+
+    #[test]
+    fn direct_outline_rejects_outside_paths_even_before_source_discovery() {
+        let root = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let uri = lsp_types::Url::from_file_path(outside.path().join("Outside.java")).unwrap();
+        let mut server = server_at(root.path());
+        server.startup_running = true;
+        let error =
+            server.document_symbols(serde_json::json!({"textDocument":{"uri":uri}})).unwrap_err();
+        assert_eq!(error.code as i32, ErrorCode::InvalidParams as i32);
     }
 
     #[test]

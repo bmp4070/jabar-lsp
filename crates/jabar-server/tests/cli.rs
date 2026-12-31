@@ -583,11 +583,28 @@ fn native_outlines_are_bounded_and_strict_queries_fail_closed() {
     run(&root, &["stop"]);
 }
 
+// A first symbol query can legitimately run against the source index alone.
+fn wait_for_hybrid(root: &tempfile::TempDir) {
+    let deadline = Instant::now() + Duration::from_secs(8);
+    loop {
+        let status = run(root, &["status"]);
+        if matches!(status["indexBackend"].as_str(), Some("memory" | "sqlite"))
+            && status["native"]["initialScanComplete"] == true
+        {
+            break;
+        }
+        assert!(Instant::now() < deadline, "{status}");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
 #[test]
 fn mixed_pages_keep_native_evidence_and_strict_queries_reject_it() {
     let root = workspace();
     std::fs::write(root.path().join("src/FooNew.java"), "class FooNew {}").unwrap();
     std::fs::write(root.path().join("src/Empty.java"), "// no symbols").unwrap();
+    run(&root, &["start", "--mode", "hybrid"]);
+    wait_for_hybrid(&root);
     let q = run(&root, &["symbol", "Foo", "--all", "--limit", "1"]);
     assert_eq!(q["returned"], 2);
     assert_eq!(q["resolution"], "syntactic_declaration");
@@ -638,15 +655,8 @@ fn sqlite_search_filters_all_changed_files_before_pagination() {
 fn hybrid_pages_count_off_page_native_matches_once() {
     let root = fanout();
     run(&root, &["start", "--mode", "hybrid"]);
-    let deadline = Instant::now() + Duration::from_secs(8);
-    loop {
-        let status = run(&root, &["status"]);
-        if status["indexBackend"] == "sqlite" && status["native"]["initialScanComplete"] == true {
-            break;
-        }
-        assert!(Instant::now() < deadline, "{status}");
-        std::thread::sleep(Duration::from_millis(20));
-    }
+    wait_for_hybrid(&root);
+    assert_eq!(run(&root, &["status"])["indexBackend"], "sqlite");
     let revision = run(&root, &["symbol", "Caller", "--limit", "1"]);
     assert_eq!(revision["total"], 103);
     let before = run(&root, &["status"])["native"]["revision"].as_i64().unwrap();

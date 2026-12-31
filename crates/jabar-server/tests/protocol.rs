@@ -583,3 +583,34 @@ fn reference_pages_preserve_ranking_and_expire_on_reload() {
     assert_eq!(harness.expect_err(id).code, lsp_server::ErrorCode::ContentModified as i32);
     harness.shutdown();
 }
+
+#[cfg(unix)]
+#[test]
+fn native_symbols_preserve_workspace_alias_but_reject_links_inside_the_cache() {
+    let temp = tempfile::tempdir().unwrap();
+    let real = temp.path().join("real");
+    let alias = temp.path().join("alias");
+    std::fs::create_dir_all(real.join("workspace")).unwrap();
+    std::os::unix::fs::symlink(&real, &alias).unwrap();
+    let root = alias.join("workspace");
+    std::fs::write(root.join("Foo.java"), "class Foo {}").unwrap();
+    let uri = lsp_types::Url::from_directory_path(&root).unwrap();
+    let mut harness = Harness::start_with_options(
+        Some(uri.as_str()),
+        default_client(),
+        json!({"index":{"mode":"hybrid"}}),
+    );
+    let id = harness.send_request("workspace/symbol", json!({"query":"Foo"}));
+    let symbols = harness.expect_ok(id);
+    assert_eq!(symbols[0]["location"]["uri"], uri.join("Foo.java").unwrap().as_str());
+
+    // Redirecting a child to the exact same database must still fail.
+    let cache = root.join(".jabar/index/native");
+    let moved = root.join(".jabar/index/moved");
+    std::fs::rename(&cache, &moved).unwrap();
+    std::os::unix::fs::symlink(&moved, &cache).unwrap();
+    let id = harness.send_request("workspace/symbol", json!({"query":"Foo"}));
+    let error = harness.expect_err(id);
+    assert!(error.message.contains("unsafe workspace path"), "{error:?}");
+    harness.shutdown();
+}

@@ -6,6 +6,39 @@ use std::sync::Weak;
 type Failure = Weak<index_cache::DefinitionHit>;
 type Job = Box<dyn FnOnce(&mut Server, &Sender<Failure>) + Send>;
 
+/// Both the FIFO transport and daemon dispatcher must reserve the control
+/// connection for the same RPCs, including requests from shared editors.
+pub enum DaemonRoute {
+    Control,
+    Interactive,
+    Bulk,
+}
+
+impl DaemonRoute {
+    pub fn shared(envelope: &serde_json::Value) -> Self {
+        let inner = &envelope["request"];
+        Self::rpc(inner["method"].as_str().unwrap_or_default(), &inner["params"])
+    }
+
+    fn rpc(method: &str, params: &serde_json::Value) -> Self {
+        match method {
+            STATUS_REQUEST | "jabar/reindex" => Self::Control,
+            "textDocument/documentSymbol" | "textDocument/definition" | "textDocument/hover" => {
+                Self::Interactive
+            }
+            "jabar/query" | "jabar/explain" => Self::operation(params["operation"].as_str()),
+            _ => Self::Bulk,
+        }
+    }
+
+    pub fn operation(operation: Option<&str>) -> Self {
+        match operation {
+            Some("definition" | "outline" | "hover") => Self::Interactive,
+            _ => Self::Bulk,
+        }
+    }
+}
+
 pub(super) struct Readers {
     bulk: Sender<Job>,
     interactive: Sender<Job>,
@@ -40,26 +73,17 @@ impl Readers {
     }
 
     pub(super) fn dispatch(&self, owner: &mut Server, request: Request) {
-        let (method, params) = if request.method == "jabar/shared" {
-            let inner = &request.params["request"];
-            (inner["method"].as_str().unwrap_or_default(), &inner["params"])
+        let route = if request.method == "jabar/shared" {
+            DaemonRoute::shared(&request.params)
         } else {
-            (request.method.as_str(), &request.params)
+            DaemonRoute::rpc(&request.method, &request.params)
         };
-        if owner.shutdown_requested || !is_index_query(method) || method == "jabar/reindex" {
+        if owner.shutdown_requested || matches!(route, DaemonRoute::Control) {
             owner.daemon_request(request, None);
             return;
         }
         let lane =
-            if matches!(
-                method,
-                "textDocument/documentSymbol" | "textDocument/definition" | "textDocument/hover"
-            ) || matches!(params["operation"].as_str(), Some("definition" | "outline" | "hover"))
-            {
-                &self.interactive
-            } else {
-                &self.bulk
-            };
+            if matches!(route, DaemonRoute::Interactive) { &self.interactive } else { &self.bulk };
         let id = request.id.clone();
         if lane.try_send(owner.read_job(request)).is_err() {
             owner.send(

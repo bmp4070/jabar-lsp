@@ -2,6 +2,7 @@
 //! one outstanding RPC, including during --all, with a private reply mailbox.
 use super::*;
 use crossbeam_channel::{Receiver, Sender, select};
+use jabar_server::server::DaemonRoute;
 use lsp_server::{RequestId, Response};
 
 pub(super) struct Client {
@@ -70,30 +71,24 @@ impl Job {
         client.directory = None;
     }
 
-    fn interactive(&self) -> bool {
+    fn route(&self) -> DaemonRoute {
         let args = &self.args;
-        let command = if args[0] == "explain" { &args[1] } else { &args[0] };
-        matches!(command.as_str(), Some("definition" | "outline" | "hover" | "--file"))
-            || matches!(
-                args.pointer("/request/method").and_then(Value::as_str),
-                Some(
-                    "textDocument/definition"
-                        | "textDocument/documentSymbol"
-                        | "textDocument/hover"
-                        | "jabar/status"
-                )
-            )
-            || matches!(
-                args.pointer("/request/params/operation").and_then(Value::as_str),
-                Some("definition" | "outline" | "hover")
-            )
+        if args.is_object() {
+            return DaemonRoute::shared(args);
+        }
+        match args[0].as_str() {
+            Some("reindex") => DaemonRoute::Control,
+            Some("explain") if args[1] == "--file" => DaemonRoute::Interactive,
+            Some("explain") => DaemonRoute::operation(args[1].as_str()),
+            name => DaemonRoute::operation(name),
+        }
     }
 }
 
 pub(super) fn listen(
     root: &Path,
     pipe: &Path,
-    control: &Client,
+    control: &mut Client,
     workers: Vec<Client>,
     incoming: Receiver<std::io::Result<String>>,
     idle: Duration,
@@ -151,7 +146,14 @@ pub(super) fn listen(
             continue;
         }
         let job = Job { dir, args };
-        let lane = if job.interactive() { &fast } else { &bulk };
+        let lane = match job.route() {
+            DaemonRoute::Control => {
+                job.execute(control, root);
+                continue;
+            }
+            DaemonRoute::Interactive => &fast,
+            DaemonRoute::Bulk => &bulk,
+        };
         if let Err(e) = lane.try_send(job) {
             reply(&e.into_inner().dir, Err(anyhow!("workspace query queue is full, retry later")));
         } else {
@@ -159,4 +161,55 @@ pub(super) fn listen(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn control_requests_bypass_both_full_transport_queues() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let (connection, server) = Connection::memory();
+        let (mut control, _) = connect(connection);
+        let (tx, rx) = crossbeam_channel::unbounded();
+        let enqueue = |key: &str, args: Value, count: usize| {
+            let name = format!("query-{key}");
+            let dir = root.join(&name);
+            fs::create_dir(&dir).unwrap();
+            fs::write(dir.join("args"), args.to_string()).unwrap();
+            for _ in 0..count {
+                tx.send(Ok(name.clone())).unwrap();
+            }
+        };
+        // With no consumers, the 33rd request in each queue must fail.
+        enqueue("outline", json!(["outline", "A.java"]), 33);
+        enqueue("search", json!(["symbol", "get", "--all"]), 33);
+        enqueue("status", json!({"request":{"method":"jabar/status","params":{}}}), 1);
+        enqueue("reindex", json!(["reindex"]), 1);
+        enqueue("shared-reindex", json!({"request":{"method":"jabar/reindex","params":{}}}), 1);
+        enqueue("stop", json!(["stop"]), 1);
+        std::thread::spawn(move || {
+            while let Ok(Message::Request(req)) = server.receiver.recv() {
+                let method = if req.method == "jabar/shared" {
+                    req.params["request"]["method"].clone()
+                } else {
+                    json!(req.method)
+                };
+                server.sender.send(Response::new_ok(req.id, method).into()).unwrap();
+            }
+        });
+        listen(root, &root.join("pipe"), &mut control, vec![], rx, Duration::ZERO).unwrap();
+        let result = |key: &str| -> Result<Value, String> {
+            serde_json::from_slice(&fs::read(root.join(format!("query-{key}/result"))).unwrap())
+                .unwrap()
+        };
+        for key in ["outline", "search"] {
+            assert!(result(key).unwrap_err().contains("queue is full"));
+        }
+        assert_eq!(result("status").unwrap()["result"], "jabar/status");
+        assert_eq!(result("reindex").unwrap(), "jabar/reindex");
+        assert_eq!(result("shared-reindex").unwrap()["result"], "jabar/reindex");
+    }
 }

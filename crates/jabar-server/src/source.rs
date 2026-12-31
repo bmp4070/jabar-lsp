@@ -115,9 +115,8 @@ struct Writer {
 
 impl Writer {
     fn publish(&mut self, batch: &[PathBuf], verify: bool) -> Result<()> {
-        if batch.is_empty() {
-            return Ok(());
-        }
+        // Even an all-error first batch must publish scanning, skipped
+        // and the current database revision before readers see the index.
         let tx = self.db.transaction()?;
         for path in batch {
             if let Some(relative) = path.strip_prefix(&self.root)?.to_str() {
@@ -231,6 +230,11 @@ impl Writer {
 
 impl SourceIndex {
     pub fn start(root: &Path, config: &NativeConfig) -> Result<Option<Self>> {
+        // Only the workspace root may be an alias (e.g. /var on macOS).
+        // Pin it for the writer and readers, retaining the client's URI in
+        // the server and checking every cache-relative component separately.
+        let canonical = root.canonicalize()?;
+        let root = canonical.as_path();
         let mut files = walk(root, config)?.peekable();
         if files.peek().is_none() {
             return Ok(None);
@@ -288,14 +292,14 @@ impl SourceIndex {
     pub fn reconcile(&self) {
         let _ = self.wake.try_send(None);
     }
-    pub fn prioritize(&self, root: &Path, path: &str) -> Result<()> {
+    pub fn prioritize(&self, path: &str) -> Result<()> {
         let relative = Path::new(path);
         anyhow::ensure!(
             relative.components().all(|c| matches!(c, std::path::Component::Normal(_)))
                 && relative.extension().is_some_and(|e| e == "java"),
             "expected a workspace-relative Java path"
         );
-        let file = paths::workspace::checked_path(root, relative)?;
+        let file = paths::workspace::checked_path(&self.root, relative)?;
         self.wake.try_send(Some(file)).context("source worker is busy")
     }
     pub fn matches_disk(&self, db: &Connection, root: &Path, path: &str) -> bool {
@@ -457,4 +461,32 @@ fn update_file(
     }
     progress.indexed += 1;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn error_only_first_batch_still_publishes_progress() {
+        let root = tempfile::tempdir().unwrap();
+        let db = cache(root.path()).unwrap();
+        db.execute("UPDATE state SET revision=7", []).unwrap();
+        let mut writer = Writer {
+            root: root.path().to_owned(),
+            db,
+            selection: vec![],
+            parser: overlay::Overlay::new(),
+            shared: Default::default(),
+            progress: Progress { scanning: true, skipped: BATCH, ..Default::default() },
+            #[cfg(feature = "native-semantic")]
+            engine: None,
+        };
+        writer.publish(&[], true).unwrap();
+        let reported = writer.shared.lock().unwrap();
+        assert!(reported.scanning);
+        assert!(!reported.initial_scan_complete);
+        assert_eq!(reported.skipped, BATCH);
+        assert_eq!(reported.revision, 7);
+    }
 }

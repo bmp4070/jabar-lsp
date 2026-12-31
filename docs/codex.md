@@ -76,11 +76,12 @@ files as stale for its session. A client shutdown leaves the daemon running.
 The separate `jabar --stdio` mode keeps the original standalone LSP lifecycle.
 
 The daemon reserves separate workers for outlines, definitions and hovers.
-Searches and reference enumeration share a second pair of workers. Status
-and stop use the control connection. Each transport queue accepts up to 32
-waiting requests. Retry a queue-full response after a short delay. A client
-timeout ends the wait and stops further page requests once the daemon sees
-the client directory disappear. An active page can still finish in the background.
+Searches and reference enumeration share a second pair of workers. CLI and
+shared LSP status and reindex requests use the control connection, along with
+CLI stop. Each transport queue accepts up to 32 waiting requests. Retry a
+queue-full response after a short delay. A client timeout ends the wait and
+stops further page requests once the daemon sees the client directory
+disappear. An active page can still finish in the background.
 
 Check `startupState` and `startupError` if the index remains unavailable.
 A ready index covers the loaded shards. It cannot prove that all Bazel targets

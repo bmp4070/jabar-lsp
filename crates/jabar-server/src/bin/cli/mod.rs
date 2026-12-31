@@ -424,7 +424,7 @@ fn serve(root: &Path, pipe: &Path, options: Value) -> Result<()> {
     lock.try_lock().context("workspace server already running")?;
     let listener = listen(pipe)?;
     let (client, server) = Connection::memory();
-    let (client, workers) = transport::connect(client);
+    let (mut client, workers) = transport::connect(client);
     let worker = std::thread::spawn(move || jabar_server::server::run_daemon(server));
     let uri = Url::from_directory_path(root).map_err(|_| anyhow!("invalid workspace path"))?;
     request(
@@ -445,7 +445,7 @@ fn serve(root: &Path, pipe: &Path, options: Value) -> Result<()> {
             }
         }
     });
-    transport::listen(root, pipe, &client, workers, rx, idle)?;
+    transport::listen(root, pipe, &mut client, workers, rx, idle)?;
     fs::remove_file(pipe)?;
     request(&client, "shutdown", Value::Null)?;
     notify(&client, "exit")?;
