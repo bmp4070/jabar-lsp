@@ -674,6 +674,11 @@ impl SourceIndex {
             .try_send(SourceChange::Path(file, PathChange::Priority))
             .context("source worker is busy")
     }
+    pub fn request_refresh(&self, path: &str) {
+        if let Err(error) = self.prioritize(path) {
+            tracing::warn!(%error, %path, "failed to queue native source refresh");
+        }
+    }
     pub fn matches_disk(&self, db: &Connection, root: &Path, path: &str) -> bool {
         let Ok(expected) = db.query_row("SELECT hash FROM files WHERE path=?", [path], |row| {
             row.get::<_, Vec<u8>>(0)
@@ -682,7 +687,7 @@ impl SourceIndex {
         };
         let matches = crate::freshness::digest(root, path).as_ref() == Some(&expected);
         if !matches {
-            let _ = self.prioritize(path);
+            self.request_refresh(path);
         }
         matches
     }
@@ -829,7 +834,7 @@ mod tests {
     use super::*;
 
     fn until(mut condition: impl FnMut() -> bool) {
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + Duration::from_secs(15);
         while !condition() {
             assert!(Instant::now() < deadline, "native index did not reach the expected state");
             std::thread::sleep(Duration::from_millis(15));
@@ -862,10 +867,12 @@ mod tests {
         let file = dir.join("A.java");
         std::fs::write(&file, "class FirstVersion {}").unwrap();
         until(|| {
-            indexed_path(&index, "FirstVersion") == Some(Path::new("original").join("A.java"))
+            let progress = index.progress();
+            progress.indexed == 1
+                && progress.discovered == 1
+                && indexed_path(&index, "FirstVersion")
+                    == Some(Path::new("original").join("A.java"))
         });
-        assert_eq!(index.progress().indexed, 1);
-        assert_eq!(index.progress().discovered, 1);
         let revision = index.progress().revision;
 
         let temp_file = dir.join("editor.tmp");

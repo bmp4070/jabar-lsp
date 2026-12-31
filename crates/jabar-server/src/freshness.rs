@@ -144,8 +144,8 @@ pub struct ProvenanceReport {
     pub files: ProvenanceSummary,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
-enum Current {
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+pub(crate) enum Current {
     Present(Vec<u8>),
     Missing,
     Unreadable,
@@ -280,7 +280,7 @@ impl RequestScope<'_> {
         summary
     }
 
-    fn current(&self, root: &Path, path: &str) -> Current {
+    pub(crate) fn current(&self, root: &Path, path: &str) -> Current {
         if let Some(hit) = self.digests.borrow().get(path) {
             return hit.clone();
         }

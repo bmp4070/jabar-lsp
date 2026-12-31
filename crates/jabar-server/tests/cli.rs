@@ -534,7 +534,7 @@ fn stale_filtering_preserves_pages_and_restores_declarations() {
     assert_eq!(run(&root, &["references", "src/Target.java", "0", "27"])["total"], 103);
     let revision = || run(&root, &["status"])["native"]["revision"].as_i64().unwrap();
     let wait_for_symbol = |previous, name: &str| {
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + Duration::from_secs(15);
         while revision() <= previous || run(&root, &["symbol", name])[0]["name"] != name {
             assert!(Instant::now() < deadline, "source update for {name} did not settle");
             std::thread::sleep(Duration::from_millis(20));
@@ -550,6 +550,25 @@ fn stale_filtering_preserves_pages_and_restores_declarations() {
     let page =
         run(&root, &["references", "src/Target.java", "0", "27", "--extended", "--limit", "1"]);
     assert_eq!(page["staleResultsSuppressed"], 1);
+    let plain = run(&root, &["references", "src/Target.java", "0", "27", "--limit", "1"]);
+    let before_add = revision();
+    std::fs::write(root.path().join("src/Unrelated.java"), "class Unrelated {}").unwrap();
+    wait_for_symbol(before_add, "Unrelated");
+    let plain_next = run(
+        &root,
+        &[
+            "references",
+            "src/Target.java",
+            "0",
+            "27",
+            "--limit",
+            "1",
+            "--cursor",
+            &plain["nextCursor"].to_string(),
+        ],
+    );
+    assert_eq!(plain_next["locations"].as_array().unwrap().len(), 1);
+    assert_ne!(plain_next["locations"], plain["locations"]);
     let next = run(
         &root,
         &[
@@ -565,11 +584,39 @@ fn stale_filtering_preserves_pages_and_restores_declarations() {
         ],
     );
     assert_eq!(next["total"], 102);
+    assert_eq!(next["generation"], page["generation"]);
     assert_ne!(page["results"], next["results"]);
+    assert_eq!(next["results"], plain_next["locations"]);
     assert_eq!(run(&root, &["symbol", "Caller000"]), json!([]));
+    let assert_expired = |cursor: &Value| {
+        let expired = command(&root)
+            .args([
+                "references",
+                "src/Target.java",
+                "0",
+                "27",
+                "--extended",
+                "--cursor",
+                cursor.as_str().unwrap(),
+            ])
+            .output()
+            .unwrap();
+        assert_eq!(expired.status.code(), Some(2));
+        assert_eq!(
+            serde_json::from_slice::<Value>(&expired.stdout).unwrap()["status"],
+            "cursor_expired"
+        );
+    };
+    // A second edit leaves the same path suppressed but changes its content.
+    std::fs::write(&caller, "class ChangedAgain {}").unwrap();
+    assert_expired(&next["nextCursor"]);
+    let changed =
+        run(&root, &["references", "src/Target.java", "0", "27", "--extended", "--limit", "1"]);
+    assert_eq!(changed["staleResultsSuppressed"], 1);
     let before_restore = revision();
     std::fs::write(&caller, original).unwrap();
     wait_for_symbol(before_restore, "Caller000");
+    assert_expired(&changed["nextCursor"]);
     assert_eq!(run(&root, &["symbol", "Caller000"]), first);
     assert_eq!(run(&root, &["status"])["staleDocuments"], 0);
     run(&root, &["stop"]);

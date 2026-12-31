@@ -71,6 +71,8 @@ for schema version 1. The LSP equivalent is `jabar/query` with an
 
 Pass `--cursor TOKEN` with the same operation and filters. A changed query
 or replaced generation expires the token. Restart from the first page.
+SCIP reference pages track the query file and all candidate files, including
+suppressed results. Native indexing of unrelated files can continue between pages.
 Use `--all` to collect pages in one CLI invocation. The CLI buffers the
 result, so use individual pages for broad searches. Legacy references use
 a JSON cursor. Use `--extended` consistently throughout a query.
@@ -155,8 +157,10 @@ buffers stay in the client session.
 
 The worker audits the workspace after missed watch events and every 12 hours
 while the watcher is available. If watch registration fails, it retries and
-audits every 10 minutes. `native.watching` reports whether registration
-succeeded. Progress includes the number of skipped files in a discovery pass. Tree-sitter recovers declarations from incomplete
+audits every 10 minutes. `native.watching` reports source watch registration.
+`compilerWatching` reports compiler watch registration. The top-level
+`watching` is true when either watcher is registered. Progress includes the
+number of skipped files in a discovery pass. Tree-sitter recovers declarations from incomplete
 files and reuses a bounded active syntax tree across edits.
 
 The SQLite compiler cache now stores a path ID with each name. Jabar checks
