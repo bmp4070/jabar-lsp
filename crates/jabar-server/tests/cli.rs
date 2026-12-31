@@ -707,7 +707,14 @@ fn warm_declarations_are_available_while_compiler_discovery_is_blocked() {
     let root = workspace();
     run(&root, &["start", "--mode", "native"]);
     assert_eq!(run(&root, &["symbol", "Foo"])[0]["name"], "Foo");
-    run(&root, &["stop"]);
+    assert_eq!(run(&root, &["stop"])["stopping"], true);
+    // The old daemon must release ownership before the next mode can start.
+    let lock = std::fs::read_dir(root.path().join("run"))
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|path| path.extension().is_some_and(|ext| ext == "lock"))
+        .unwrap();
+    std::fs::File::open(lock).unwrap().try_lock().expect("stop replied before unlock");
 
     let bazel = root.path().join("slow-bazel");
     std::fs::write(&bazel, "#!/bin/sh\nsleep 3\nexit 1\n").unwrap();

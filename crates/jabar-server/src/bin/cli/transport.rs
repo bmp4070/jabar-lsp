@@ -23,7 +23,7 @@ impl Client<'_> {
     }
 }
 
-fn reply(dir: &Path, result: Result<Value>) {
+pub(super) fn reply(dir: &Path, result: Result<Value>) {
     let pending = dir.join("pending");
     if let Ok(data) = serde_json::to_vec(&result.map_err(|err| err.to_string()))
         && fs::write(&pending, data).is_ok()
@@ -74,7 +74,7 @@ pub(super) fn listen(
     incoming: Receiver<std::io::Result<String>>,
     idle: Duration,
     workers_per_lane: usize,
-) -> Result<()> {
+) -> Result<Option<PathBuf>> {
     let mut control = Overlay::new();
     let (bulk, bulk_rx) = crossbeam_channel::bounded::<Job>(QUEUE_SIZE);
     let (fast, fast_rx) = crossbeam_channel::bounded::<Job>(QUEUE_SIZE);
@@ -104,7 +104,7 @@ pub(super) fn listen(
         let name = select! {
             recv(incoming) -> line => line??,
             recv(completed) -> _ => { active -= 1; continue; },
-            recv(timer) -> _ => break,
+            recv(timer) -> _ => return Ok(None),
         };
         if !name.starts_with("query-") || name.contains('/') {
             continue;
@@ -121,8 +121,7 @@ pub(super) fn listen(
             }
         };
         if args == json!(["stop"]) {
-            reply(&dir, Ok(json!({"stopping":true})));
-            break;
+            return Ok(Some(dir));
         }
         let job = Job { dir, args };
         let lane = match job.route() {
@@ -139,7 +138,6 @@ pub(super) fn listen(
             active += 1;
         }
     }
-    Ok(())
 }
 
 #[cfg(test)]
@@ -182,7 +180,9 @@ mod tests {
         enqueue("reindex", json!(["reindex"]), 1);
         enqueue("shared-reindex", shared("jabar/reindex"), 1);
         enqueue("stop", json!(["stop"]), 1);
-        listen(root, &root.join("pipe"), &daemon, rx, Duration::ZERO, 0).unwrap();
+        let stop = listen(root, &root.join("pipe"), &daemon, rx, Duration::ZERO, 0).unwrap();
+        assert_eq!(stop, Some(root.join("query-stop")));
+        assert!(!root.join("query-stop/result").exists());
         daemon.stop().unwrap();
         worker.join().unwrap().unwrap();
         let result = |key: &str| -> Result<Value, String> {

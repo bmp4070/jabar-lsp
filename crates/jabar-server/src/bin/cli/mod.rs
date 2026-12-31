@@ -436,10 +436,17 @@ fn serve(root: &Path, pipe: &Path, options: Value) -> Result<()> {
             }
         }
     });
-    transport::listen(root, pipe, &daemon, rx, idle, transport::WORKERS)?;
-    fs::remove_file(pipe)?;
+    let stop = transport::listen(root, pipe, &daemon, rx, idle, transport::WORKERS)?;
     daemon.stop()?;
-    worker.join().map_err(|_| anyhow!("workspace worker panicked"))?
+    worker.join().map_err(|_| anyhow!("workspace worker panicked"))??;
+    // An acknowledged stop must allow an immediate restart. Remove the old
+    // FIFO while we still own the lock so we cannot unlink its replacement.
+    fs::remove_file(pipe)?;
+    drop(lock);
+    if let Some(dir) = stop {
+        transport::reply(&dir, Ok(json!({"stopping":true})));
+    }
+    Ok(())
 }
 
 fn request(client: &mut Client<'_>, method: &str, params: Value) -> Result<Value> {
