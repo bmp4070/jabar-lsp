@@ -79,14 +79,9 @@ fn respond(
     id: RequestId,
     run: impl FnOnce() -> Result<serde_json::Value, RequestError>,
 ) -> Response {
-    match std::panic::catch_unwind(AssertUnwindSafe(run)) {
-        Ok(Ok(value)) => Response::new_ok(id, value),
-        Ok(Err(err)) => Response::new_err(id, err.code as i32, err.message),
-        Err(_) => Response::new_err(
-            id,
-            ErrorCode::InternalError as i32,
-            "navigation handler panicked".into(),
-        ),
+    match guarded(&id, run) {
+        Ok(value) => Response::new_ok(id, value),
+        Err(err) => err.response(id),
     }
 }
 

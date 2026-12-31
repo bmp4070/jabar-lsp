@@ -92,11 +92,6 @@ fn is_index_query(method: &str) -> bool {
     )
 }
 
-/// Performs the `initialize` handshake and runs until the client disconnects.
-pub fn run_server(connection: Connection) -> anyhow::Result<()> {
-    run_connection(connection)
-}
-
 pub const DAEMON_WAIT: &str = "jabar: waiting for initial index";
 
 /// The shared stdio bridge owns its buffers. Each lookup is independent so
@@ -109,7 +104,8 @@ pub struct SharedQuery {
     pub utf8: bool,
 }
 
-fn run_connection(connection: Connection) -> anyhow::Result<()> {
+/// Performs the `initialize` handshake and runs until the client disconnects.
+pub fn run_server(connection: Connection) -> anyhow::Result<()> {
     let (id, params) = connection.initialize_start().context("initialize handshake failed")?;
     let init_timer = crate::bench::start();
     let params: lsp_types::InitializeParams =
@@ -669,16 +665,16 @@ impl Workspace {
         self.startup.loading() || self.refresh_running || self.explicit_load_running
     }
 
+    fn has_compiler(&self) -> bool {
+        self.index.is_some() || self.sqlite.is_some()
+    }
+
     fn has_index(&self) -> bool {
-        self.index.is_some() || self.sqlite.is_some() || self.source.is_some()
+        self.has_compiler() || self.source.is_some()
     }
 
     fn waits_for_startup(&self, request: &Request) -> bool {
-        if !self.startup.loading()
-            || self.index.is_some()
-            || self.sqlite.is_some()
-            || !is_index_query(&request.method)
-        {
+        if !self.startup.loading() || self.has_compiler() || !is_index_query(&request.method) {
             return false;
         }
         // Keep compiler-only requests parked until their backend is known.
@@ -700,8 +696,7 @@ impl Workspace {
     fn direct_outline(&self) -> bool {
         self.startup.loading()
             && matches!(self.config.index.mode, Mode::Hybrid | Mode::Auto)
-            && self.index.is_none()
-            && self.sqlite.is_none()
+            && !self.has_compiler()
     }
 
     fn index_not_ready(&self) -> RequestError {
@@ -742,7 +737,6 @@ pub struct Server {
     state: Workspace,
     session: Session,
     sender: Sender<Message>,
-    /// Present once a workspace root is known. Queries against it come later.
     vfs: Vfs,
     /// Parses open files the index cannot see yet.
     ///
@@ -1323,8 +1317,7 @@ impl Server {
 
     fn discover_new_shards(&mut self) {
         if self.state.config.index.mode == Mode::Native
-            || self.state.index.is_some()
-            || self.state.sqlite.is_some()
+            || self.state.has_compiler()
             || self.refresh_intent == RefreshIntent::AwaitingBuild
             || self.state.source.is_none()
         {
@@ -1710,64 +1703,30 @@ impl Server {
             }
             return;
         }
+        // An explicit load replies when its background worker finishes.
         let id = request.id.clone();
-
-        if request.method == LOAD_INDEX_REQUEST {
+        let result = guarded(&id, || {
             if self.shutdown_requested {
-                self.send(
-                    Response::new_err(
-                        id,
-                        ErrorCode::InvalidRequest as i32,
-                        "server is shutting down".to_owned(),
-                    )
-                    .into(),
-                );
-                return;
+                return Err(RequestError::new(
+                    ErrorCode::InvalidRequest,
+                    "server is shutting down".into(),
+                ));
             }
-            let outcome = std::panic::catch_unwind(AssertUnwindSafe(|| {
-                self.load_index(id.clone(), request.params)
-            }));
-            match outcome {
-                Ok(Ok(())) => {}
-                Ok(Err(err)) => {
-                    tracing::warn!(%err, "request failed");
-                    self.send(Response::new_err(id, err.code as i32, err.message).into());
-                }
-                Err(_) => {
-                    tracing::error!(?id, "handler panicked");
-                    self.send(
-                        Response::new_err(
-                            id,
-                            ErrorCode::InternalError as i32,
-                            "internal error; the server has logged it".to_owned(),
-                        )
-                        .into(),
-                    );
-                }
+            match request.method.as_str() {
+                LOAD_INDEX_REQUEST => self.load_index(request.id, request.params).map(|()| None),
+                STATUS_REQUEST => Ok(Some(serde_json::to_value(self.status())?)),
+                "jabar/reindex" => self.reindex(request.params).map(Some),
+                _ => self.query().dispatch(request).map(Some),
             }
-            return;
-        }
-
-        // A handler that unwinds must not take the session with it, and the
-        // client is still owed a response.
-        let outcome = std::panic::catch_unwind(AssertUnwindSafe(|| self.dispatch(request)));
-
-        let response = match outcome {
-            Ok(Ok(value)) => Response::new_ok(id, value),
-            Ok(Err(err)) => {
+        });
+        let response = match result {
+            Ok(None) => return,
+            Ok(Some(value)) => Response::new_ok(id, value),
+            Err(err) => {
                 if err.sqlite_failed {
                     self.recover_sqlite();
                 }
-                tracing::warn!(%err, "request failed");
-                Response::new_err(id, err.code as i32, err.message)
-            }
-            Err(_panic) => {
-                tracing::error!(?id, "handler panicked");
-                Response::new_err(
-                    id,
-                    ErrorCode::InternalError as i32,
-                    "internal error; the server has logged it".to_owned(),
-                )
+                err.response(id)
             }
         };
         self.send(response.into());
@@ -1776,22 +1735,6 @@ impl Server {
     fn finish_startup_requests(&mut self) {
         for request in std::mem::take(&mut self.pending_startup_requests) {
             self.on_request(request);
-        }
-    }
-
-    fn dispatch(&mut self, request: Request) -> Result<serde_json::Value, RequestError> {
-        // Requests arriving after `shutdown` must be refused, per the spec.
-        if self.shutdown_requested {
-            return Err(RequestError::new(
-                ErrorCode::InvalidRequest,
-                "server is shutting down".to_owned(),
-            ));
-        }
-
-        match request.method.as_str() {
-            STATUS_REQUEST => Ok(serde_json::to_value(self.status())?),
-            "jabar/reindex" => self.reindex(request.params),
-            _ => self.query().dispatch(request),
         }
     }
 
@@ -2321,8 +2264,7 @@ impl QueryContext<'_> {
                 | "textDocument/hover"
                 | "textDocument/references"
                 | "jabar/references"
-        ) && self.state.index.is_none()
-            && self.state.sqlite.is_none()
+        ) && !self.state.has_compiler()
         {
             let operation = match request.method.as_str() {
                 "textDocument/definition" => "definition",
@@ -2773,15 +2715,13 @@ impl QueryContext<'_> {
         // holds is both more current and the only way to see a file that was
         // never built.
         let path = VfsPath::Real(root.join(&relative));
-        let live_text = self.session.documents.get(&path).map(|doc| doc.text.clone());
-        let live = if let Some(text) = live_text {
-            Some(self.overlay.parse(&relative, &text))
+        let live = if let Some(doc) = self.session.documents.get(&path) {
+            Some(self.overlay.parse(&relative, &doc.text))
         } else if self.state.direct_outline()
             || self.session.stale_documents.contains(&path)
             || self.state.observations.stale(Path::new(root.as_str()), &relative)
             || (self.state.source.is_some()
-                && (!self.state.observations.contains(&relative)
-                    || (self.state.sqlite.is_none() && self.state.index.is_none())))
+                && (!self.state.observations.contains(&relative) || !self.state.has_compiler()))
         {
             // A saved, closed file remains newer than the index. Failure to
             // read it still shadows old declarations rather than reviving them.
@@ -2928,7 +2868,7 @@ impl QueryContext<'_> {
         let mut guard = self.state.telemetry.start(op);
         guard.at_revision(self.revision);
 
-        if self.state.sqlite.is_none() && self.state.index.is_none() {
+        if !self.state.has_compiler() {
             return Err(self.state.index_not_ready());
         }
         let Some((root, relative)) = self.resolve_query(&params.item.uri) else {
@@ -4235,7 +4175,27 @@ impl From<symbol_index::disk::Error> for RequestError {
         }
     }
 }
+// A handler that unwinds still owes the client a response. This applies to
+// standalone requests, daemon control operations and reads on FIFO workers.
+fn guarded<T>(
+    id: &RequestId,
+    run: impl FnOnce() -> Result<T, RequestError>,
+) -> Result<T, RequestError> {
+    std::panic::catch_unwind(AssertUnwindSafe(run)).unwrap_or_else(|_| {
+        tracing::error!(?id, "handler panicked");
+        Err(RequestError::new(
+            ErrorCode::InternalError,
+            "internal error; the server has logged it".into(),
+        ))
+    })
+}
+
 impl RequestError {
+    fn response(self, id: RequestId) -> Response {
+        tracing::warn!(error = %self, "request failed");
+        Response::new_err(id, self.code as i32, self.message)
+    }
+
     fn new(code: ErrorCode, message: String) -> RequestError {
         RequestError { code, message, sqlite_failed: false }
     }

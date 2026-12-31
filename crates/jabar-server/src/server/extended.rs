@@ -279,7 +279,7 @@ impl QueryContext<'_> {
         {
             return Ok(());
         }
-        let compiler = self.state.sqlite.is_some() || self.state.index.is_some();
+        let compiler = self.state.has_compiler();
         if !compiler && !op.syntax() {
             answer.status = QueryStatus::Unsupported;
             answer.warnings.push("This operation requires a semantic backend".into());
@@ -325,8 +325,7 @@ impl QueryContext<'_> {
         };
         page.set(answer, &self.state.reference_cursor_keys, rows, total, false);
         self.declaration_evidence(answer, source_count);
-        if self.state.startup.loading() && self.state.index.is_none() && self.state.sqlite.is_none()
-        {
+        if self.state.startup.loading() && !self.state.has_compiler() {
             answer
                 .warnings
                 .push("Compiler index is loading. Showing source declarations only".into());
@@ -378,7 +377,7 @@ impl QueryContext<'_> {
             row["backend"] = json!(backend);
             row["resolution"] = json!(resolution);
         }
-        let compiler = self.state.sqlite.is_some() || self.state.index.is_some();
+        let compiler = self.state.has_compiler();
         if compiler
             && (source_count < answer.results.len()
                 || (source_count == 0 && answer.results.is_empty()))
@@ -554,7 +553,7 @@ impl QueryContext<'_> {
             return false;
         }
         let Some(source) = &self.state.source else { return false };
-        if self.state.sqlite.is_none() && self.state.index.is_none() {
+        if !self.state.has_compiler() {
             return true;
         }
         if !self.session.stale_documents.is_empty() {
