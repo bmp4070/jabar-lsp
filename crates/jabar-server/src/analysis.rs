@@ -173,6 +173,7 @@ impl QueryResult {
         }
         if self.status == QueryStatus::RequirementsUnsatisfied {
             self.results.clear();
+            self.candidates.clear();
             self.returned = 0;
             self.next_cursor = None;
             self.truncated = false;
@@ -183,6 +184,17 @@ impl QueryResult {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn unsatisfied_requirements_do_not_leak_ambiguous_candidates() {
+        let mut result = QueryResult::new("1".into());
+        result.status = QueryStatus::Ambiguous;
+        result.candidates.push(Candidate { kind: "field", name: "x".into() });
+        result.enforce(Requirements { require_fresh: true, ..Requirements::default() });
+        assert_eq!(result.status, QueryStatus::RequirementsUnsatisfied);
+        assert!(result.candidates.is_empty());
+        assert!(serde_json::to_value(&result).unwrap().get("candidates").is_none());
+    }
+
     #[test]
     fn ambiguity_serialises_candidates_and_no_symbol() {
         let mut result = QueryResult::new("1".into());

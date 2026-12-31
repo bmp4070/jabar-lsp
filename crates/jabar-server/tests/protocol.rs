@@ -760,10 +760,20 @@ mod provenance {
         }
 
         fn query(&self, harness: &mut Harness, line: u32, extra: Value) -> Value {
+            self.query_at(harness, line, 8, extra)
+        }
+
+        fn query_at(
+            &self,
+            harness: &mut Harness,
+            line: u32,
+            character: u32,
+            extra: Value,
+        ) -> Value {
             let mut params = json!({
                 "operation": "definition",
                 "textDocument": { "uri": self.root().join(SERVICE).unwrap() },
-                "position": { "line": line, "character": 8 },
+                "position": { "line": line, "character": character },
             });
             for (key, value) in extra.as_object().unwrap() {
                 params[key] = value.clone();
@@ -800,6 +810,135 @@ mod provenance {
     fn assert_strict_fails(answer: &Value) {
         assert_eq!(answer["status"], "requirements_unsatisfied", "{answer}");
         assert_eq!(answer["results"], json!([]));
+    }
+
+    #[test]
+    fn hover_judges_the_file_the_tooltip_came_from_not_only_the_cursor_file() {
+        // Finding 3: the signature and docs shown for a symbol live in its
+        // definition file. A stale definition file must not pass strict mode
+        // because the cursor file is fine.
+        const CALLER: &str = "src/Caller.java";
+        let fixture = Fixture::new(V1);
+        std::fs::write(
+            fixture.dir.path().join(CALLER),
+            "class Caller { PaymentService service; }\n",
+        )
+        .unwrap();
+        let mut definition = scip::types::Occurrence::new();
+        definition.symbol = CLASS.to_owned();
+        definition.range = vec![0, 6, 20];
+        definition.symbol_roles = scip::types::SymbolRole::Definition as i32;
+        let mut info = scip::types::SymbolInformation::new();
+        info.symbol = CLASS.to_owned();
+        info.display_name = "PaymentService".to_owned();
+        info.kind = scip::types::symbol_information::Kind::Class.into();
+        info.documentation.push("Charges the customer card.".to_owned());
+        let mut service = scip::types::Document::new();
+        service.language = "java".to_owned();
+        service.relative_path = SERVICE.to_owned();
+        service.occurrences.push(definition);
+        service.symbols.push(info);
+        let mut reference = scip::types::Occurrence::new();
+        reference.symbol = CLASS.to_owned();
+        reference.range = vec![0, 15, 29];
+        let mut caller = scip::types::Document::new();
+        caller.language = "java".to_owned();
+        caller.relative_path = CALLER.to_owned();
+        caller.occurrences.push(reference);
+        let mut shard = scip::types::Index::new();
+        shard.documents.push(service);
+        shard.documents.push(caller);
+        std::fs::write(fixture.index().join("pay.scip"), shard.write_to_bytes().unwrap()).unwrap();
+
+        let mut harness = fixture.start();
+        let hover = |harness: &mut Harness, extra: Value| {
+            let mut params = json!({
+                "operation": "hover",
+                "textDocument": { "uri": fixture.root().join(CALLER).unwrap() },
+                "position": { "line": 0, "character": 20 },
+            });
+            for (key, value) in extra.as_object().unwrap() {
+                params[key] = value.clone();
+            }
+            let id = harness.send_request("jabar/query", params);
+            harness.expect_ok(id)
+        };
+        let before = hover(&mut harness, json!({}));
+        assert!(before["results"].to_string().contains("Charges the customer card"), "{before}");
+
+        // Only the definition's file changes; the cursor file is untouched.
+        std::fs::write(fixture.dir.path().join(SERVICE), V2).unwrap();
+        let after = hover(&mut harness, json!({}));
+        assert!(!after.to_string().contains("Charges the customer card"), "{after}");
+        assert_eq!(after["status"], "stale", "{after}");
+        for flag in ["requireFresh", "requireCompiler"] {
+            let strict = hover(&mut harness, json!({ flag: true }));
+            assert_ne!(strict["status"], "resolved", "{strict}");
+            assert_eq!(strict["results"], json!([]), "{strict}");
+            assert!(!strict.to_string().contains("Charges the customer card"), "{strict}");
+        }
+        harness.shutdown();
+    }
+
+    fn symbol_search(_fixture: &Fixture, harness: &mut Harness, extra: Value) -> Value {
+        let mut params = json!({ "operation": "symbol", "query": "NoSuchSymbol" });
+        for (key, value) in extra.as_object().unwrap() {
+            params[key] = value.clone();
+        }
+        let id = harness.send_request("jabar/query", params);
+        harness.expect_ok(id)
+    }
+
+    #[test]
+    fn an_empty_answer_is_verified_only_when_every_shard_has_an_accepted_manifest() {
+        // Finding 4: "nothing found" used to satisfy --require-compiler in a
+        // workspace with no manifests at all.
+        let fixture = Fixture::new(V1);
+        let shard = fixture.shard("pay.scip", 0);
+        let mut harness = fixture.start();
+        let empty = symbol_search(&fixture, &mut harness, json!({}));
+        assert_eq!(empty["results"], json!([]), "{empty}");
+        assert_eq!(empty["provenance"]["compilerInputVerified"], false, "{empty}");
+        for flag in ["requireFresh", "requireCompiler"] {
+            let strict = symbol_search(&fixture, &mut harness, json!({ flag: true }));
+            assert_strict_fails(&strict);
+        }
+        // A positional query with no symbol under the cursor is Unresolved, not
+        // compiler-indexed, so requireCompiler fails closed. Intended.
+        let positional = fixture.query_at(&mut harness, 1, 0, json!({ "requireCompiler": true }));
+        assert_strict_fails(&positional);
+        harness.shutdown();
+
+        fixture.manifest(&shard, V1);
+        let mut harness = fixture.start();
+        let ok = symbol_search(&fixture, &mut harness, json!({ "requireCompiler": true }));
+        assert_ne!(ok["status"], "requirements_unsatisfied", "{ok}");
+        assert_eq!(ok["provenance"]["compilerInputVerified"], true, "{ok}");
+        // Verified manifests prove nothing about the workspace being unedited,
+        // so freshness is still not claimed.
+        let fresh = symbol_search(&fixture, &mut harness, json!({ "requireFresh": true }));
+        assert_strict_fails(&fresh);
+        harness.shutdown();
+    }
+
+    #[test]
+    fn a_manifest_written_after_the_shard_is_used_after_a_restart() {
+        // Finding 5, end to end: the first run cached "no manifest".
+        let fixture = Fixture::new(V1);
+        let shard = fixture.shard("pay.scip", 0);
+        let mut harness = fixture.start();
+        assert_eq!(
+            harness.status()["compilerInputManifests"],
+            json!({"accepted": 0, "rejected": 0})
+        );
+        harness.shutdown();
+        fixture.manifest(&shard, V1);
+        let mut harness = fixture.start();
+        assert_eq!(
+            harness.status()["compilerInputManifests"],
+            json!({"accepted": 1, "rejected": 0})
+        );
+        harness.shutdown();
     }
 
     #[test]

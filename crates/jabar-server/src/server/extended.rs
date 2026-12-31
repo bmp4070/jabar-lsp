@@ -306,14 +306,11 @@ impl Server {
         } else {
             self.compiler_query(op, params, page, answer)?;
         }
-        if answer.backends.contains(&BackendKind::Scip) {
-            answer
-                .warnings
-                .push("Compiler target coverage and source provenance are unverified".into());
-            if self.coverage.as_ref().is_some_and(|c| c.state == "partial") {
-                answer.coverage.state = CoverageState::Partial;
-                answer.warnings.push("The last recorded Bazel build was partial".into());
-            }
+        if answer.backends.contains(&BackendKind::Scip)
+            && self.coverage.as_ref().is_some_and(|c| c.state == "partial")
+        {
+            answer.coverage.state = CoverageState::Partial;
+            answer.warnings.push("The last recorded Bazel build was partial".into());
         }
         Ok(())
     }
@@ -388,8 +385,12 @@ impl Server {
         let summary = self.observations.request_summary();
         let compiler = answer.resolution == ResolutionKind::CompilerIndexed;
         // Nothing consulted is vacuously verified only when nothing was
-        // returned; a non-empty answer must name the files it relies on.
-        let report = summary.report(answer.results.is_empty());
+        // returned AND every shard that could have held a match has an
+        // accepted manifest; otherwise "nothing found" may itself be the part
+        // the compiler never vouched for. A non-empty answer must name the
+        // files it relies on.
+        let report =
+            summary.report(answer.results.is_empty() && self.observations.fully_manifested());
         if compiler
             && report.compiler_input_verified
             && summary.total() > 0
@@ -404,6 +405,11 @@ impl Server {
             answer.warnings.push(
                 "Some source files changed since the compiler indexed them; results from them are not current".into(),
             );
+        }
+        if answer.backends.contains(&BackendKind::Scip) && !report.compiler_input_verified {
+            answer
+                .warnings
+                .push("Compiler target coverage and source provenance are unverified".into());
         }
         if compiler && !report.compiler_input_verified && !summary.any_known_stale() {
             answer.warnings.push(
@@ -655,7 +661,7 @@ impl Server {
             s.files().iter().any(|file| {
                 let path = file.path().to_string_lossy();
                 !self.observations.contains(&path)
-                    || self.observations.stale(Path::new(root.as_str()), &path)
+                    || self.observations.stale_unrecorded(Path::new(root.as_str()), &path)
             })
         })
     }

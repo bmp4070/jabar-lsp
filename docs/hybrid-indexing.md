@@ -80,8 +80,28 @@ accepts a manifest only when the shard digest matches the adjacent shard bytes.
 It rejects the whole manifest for a bad schema, algorithm, digest, origin or
 unsafe path. Shards that disagree about a file are a conflict and the file is
 never reported current. Manifests are scanned once per shard generation and
-stored in `observations-v1.sqlite`. `/jabar/status` reports
+sidecar state (presence, length, modification time), so a manifest that lands
+after its shard is picked up on the next load. The result is stored in
+`observations-v1.sqlite`. `/jabar/status` reports
 `compilerInputManifests.accepted` and `.rejected`.
+
+The aspect hashes the sources inside the indexing action, before and after
+scip-java runs, and omits any file whose two digests differ. A file saved while
+the indexer ran therefore has no compiler digest and is unverified. A change
+that reverts inside the window cannot be detected. A manifest is also bound to
+the shard the server loaded: if the shard's length or modification time no
+longer matches what was loaded (a rebuild after load), the manifest is rejected
+rather than vouching for occurrences from the older shard.
+
+An answer that returns nothing counts as verified only when every shard of the
+loaded index has an accepted manifest. Under `requireCompiler` that proves
+only that every shard has a manifest, not that the workspace is unedited;
+`requireFresh` still fails closed for such an answer. A positional query with
+no symbol under the cursor is unresolved and fails `requireCompiler` by
+design. The manifest binding uses the shard's length and modification time as
+loaded; no shard digest is taken at load, so a rewrite that preserves both is a
+residual risk. Hover also checks the file the
+signature and documentation came from, not only the cursor's file.
 
 Per file, provenance is one of: compiler input verified, compiler input
 mismatch, changed since observation, unchanged since observation, unknown,
