@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use jabar_server::server::DAEMON_WAIT as WAIT;
-use lsp_server::{Connection, Message, Notification, Request};
+use jabar_server::server::Daemon;
 use lsp_types::Url;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -414,7 +414,7 @@ fn serve(root: &Path, pipe: &Path, options: Value) -> Result<()> {
     } else {
         options
     };
-    serde_json::from_value::<jabar_server::config::Config>(options.clone())?;
+    let config = serde_json::from_value::<jabar_server::config::Config>(options)?;
     let idle = seconds("JABAR_IDLE_SECS", if background.is_some() { 1800 } else { 0 })?;
     let lock = File::options()
         .write(true)
@@ -423,18 +423,9 @@ fn serve(root: &Path, pipe: &Path, options: Value) -> Result<()> {
         .open(pipe.with_extension("lock"))?;
     lock.try_lock().context("workspace server already running")?;
     let listener = listen(pipe)?;
-    let (client, server) = Connection::memory();
-    let (mut client, workers) = transport::connect(client);
-    let worker = std::thread::spawn(move || jabar_server::server::run_daemon(server));
-    let uri = Url::from_directory_path(root).map_err(|_| anyhow!("invalid workspace path"))?;
-    request(
-        &client,
-        "initialize",
-        json!({
-            "processId":null, "rootUri":uri, "capabilities":{}, "initializationOptions":options,
-        }),
-    )?;
-    notify(&client, "initialized")?;
+    let root_path = paths::AbsPathBuf::try_from(root.to_str().context("invalid workspace path")?)
+        .map_err(|_| anyhow!("expected an absolute workspace path"))?;
+    let (daemon, worker) = Daemon::start(root_path, config);
     println!("{}", json!({"pid":std::process::id(), "root":root}));
     std::io::stdout().flush()?;
     let (tx, rx) = crossbeam_channel::bounded(128);
@@ -445,19 +436,13 @@ fn serve(root: &Path, pipe: &Path, options: Value) -> Result<()> {
             }
         }
     });
-    transport::listen(root, pipe, &mut client, workers, rx, idle)?;
+    transport::listen(root, pipe, &daemon, rx, idle, transport::WORKERS)?;
     fs::remove_file(pipe)?;
-    request(&client, "shutdown", Value::Null)?;
-    notify(&client, "exit")?;
-    worker.join().map_err(|_| anyhow!("LSP worker panicked"))?
+    daemon.stop()?;
+    worker.join().map_err(|_| anyhow!("workspace worker panicked"))?
 }
 
-fn notify(client: &Client, method: &str) -> Result<()> {
-    client.sender.send(Notification::new(method.to_owned(), json!({})).into())?;
-    Ok(())
-}
-
-fn request(client: &Client, method: &str, params: Value) -> Result<Value> {
+fn request(client: &mut Client<'_>, method: &str, params: Value) -> Result<Value> {
     let response = client.call(method, params)?;
     if let Some(error) = response.error {
         if error.message == WAIT {
@@ -468,7 +453,7 @@ fn request(client: &Client, method: &str, params: Value) -> Result<Value> {
     Ok(response.result.unwrap_or_default())
 }
 
-fn query(client: &Client, root: &Path, args: &[String]) -> Result<Value> {
+fn query(client: &mut Client<'_>, root: &Path, args: &[String]) -> Result<Value> {
     if let [cmd, flag, path] = args
         && cmd == "explain"
         && flag == "--file"
@@ -519,12 +504,20 @@ fn query(client: &Client, root: &Path, args: &[String]) -> Result<Value> {
             request(client, "jabar/reindex", json!({"file":file}))
         }
         [cmd] if cmd == "reindex" => request(client, "jabar/reindex", json!({})),
-        [cmd] if cmd == "status" => request(client, "jabar/status", json!({})),
+        [cmd] if cmd == "status" => request(client, "jabar/status", json!({})).map(|mut state| {
+            state["daemonPid"] = json!(std::process::id());
+            state
+        }),
         _ => navigation(client, root, args, extended),
     }
 }
 
-fn navigation(client: &Client, root: &Path, args: &[String], extended: bool) -> Result<Value> {
+fn navigation(
+    client: &mut Client<'_>,
+    root: &Path,
+    args: &[String],
+    extended: bool,
+) -> Result<Value> {
     let [command, subject, rest @ ..] = args else { bail!("{HELP}") };
     let command = command.as_str();
     let mut params = json!({});
@@ -622,7 +615,7 @@ fn navigation(client: &Client, root: &Path, args: &[String], extended: bool) -> 
     request(client, method, params)
 }
 
-fn collect_pages(client: &Client, mut params: Value, mut result: Value) -> Result<Value> {
+fn collect_pages(client: &mut Client<'_>, mut params: Value, mut result: Value) -> Result<Value> {
     while let Some(token) = result["nextCursor"].as_str() {
         params["cursor"] = json!(token);
         let mut page = request(client, "jabar/query", params.clone())?;

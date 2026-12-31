@@ -17,7 +17,7 @@ use serde_json::{Value, json};
 
 use super::{WAIT, discover, exchange, options, pipe_path, workspace_uri};
 
-pub(super) fn forward(client: &super::Client, params: Value) -> Result<Value> {
+pub(super) fn forward(client: &mut super::Client<'_>, params: Value) -> Result<Value> {
     let response = client.call("jabar/shared", params)?;
     if response.error.as_ref().is_some_and(|e| e.message == WAIT) {
         bail!(WAIT);

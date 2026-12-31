@@ -1,46 +1,26 @@
-//! The listener owns control requests. Fixed transport workers can each have
-//! one outstanding RPC, including during --all, with a private reply mailbox.
+//! Control operations stay on the listener. Each worker handles one client
+//! through all pages, acquiring a fresh workspace snapshot for each lookup.
 use super::*;
-use crossbeam_channel::{Receiver, Sender, select};
+use crossbeam_channel::{Receiver, select};
 use jabar_server::server::DaemonRoute;
-use lsp_server::{RequestId, Response};
+use lsp_server::Response;
+use overlay::Overlay;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 
-pub(super) struct Client {
-    pub sender: Sender<Message>,
-    id: RequestId,
-    replies: Receiver<Response>,
-    directory: Option<PathBuf>,
+pub(super) const WORKERS: usize = 2;
+const QUEUE_SIZE: usize = 32;
+
+pub(super) struct Client<'a> {
+    daemon: &'a Daemon,
+    overlay: &'a mut Overlay,
+    directory: &'a Path,
 }
 
-impl Client {
-    pub fn call(&self, method: &str, params: Value) -> Result<Response> {
-        if let Some(dir) = &self.directory {
-            ensure!(dir.is_dir(), "client disconnected");
-        }
-        self.sender.send(Request::new(self.id.clone(), method.into(), params).into())?;
-        Ok(self.replies.recv()?)
+impl Client<'_> {
+    pub fn call(&mut self, method: &str, params: Value) -> Result<Response> {
+        ensure!(self.directory.is_dir(), "client disconnected");
+        self.daemon.call(self.overlay, method, params)
     }
-}
-
-pub(super) fn connect(connection: Connection) -> (Client, Vec<Client>) {
-    let mut routes = std::collections::HashMap::new();
-    let mut clients = Vec::new();
-    for n in 0..=6 {
-        let id = RequestId::from(n);
-        let (tx, replies) = crossbeam_channel::bounded(1);
-        routes.insert(id.clone(), tx);
-        clients.push(Client { sender: connection.sender.clone(), id, replies, directory: None });
-    }
-    std::thread::spawn(move || {
-        for message in connection.receiver {
-            if let Message::Response(response) = message
-                && let Some(tx) = routes.get(&response.id)
-            {
-                let _ = tx.send(response);
-            }
-        }
-    });
-    (clients.pop().unwrap(), clients)
 }
 
 fn reply(dir: &Path, result: Result<Value>) {
@@ -58,17 +38,19 @@ struct Job {
 }
 
 impl Job {
-    fn execute(self, client: &mut Client, root: &Path) {
-        client.directory = Some(self.dir.clone());
-        let result = if self.args.is_object() {
-            shared::forward(client, self.args)
-        } else {
-            serde_json::from_value::<Vec<String>>(self.args)
-                .map_err(anyhow::Error::from)
-                .and_then(|args| query(client, root, &args))
-        };
+    fn execute(self, daemon: &Daemon, overlay: &mut Overlay, root: &Path) {
+        let mut client = Client { daemon, overlay, directory: &self.dir };
+        // Keep the worker and its completion signal alive if a handler unwinds.
+        let result = catch_unwind(AssertUnwindSafe(|| {
+            if self.args.is_object() {
+                shared::forward(&mut client, self.args)
+            } else {
+                let args: Vec<String> = serde_json::from_value(self.args)?;
+                query(&mut client, root, &args)
+            }
+        }))
+        .unwrap_or_else(|_| Err(anyhow!("workspace request panicked")));
         reply(&self.dir, result);
-        client.directory = None;
     }
 
     fn route(&self) -> DaemonRoute {
@@ -77,7 +59,7 @@ impl Job {
             return DaemonRoute::shared(args);
         }
         match args[0].as_str() {
-            Some("reindex") => DaemonRoute::Control,
+            Some("status" | "reindex") => DaemonRoute::Control,
             Some("explain") if args[1] == "--file" => DaemonRoute::Interactive,
             Some("explain") => DaemonRoute::operation(args[1].as_str()),
             name => DaemonRoute::operation(name),
@@ -88,24 +70,29 @@ impl Job {
 pub(super) fn listen(
     root: &Path,
     pipe: &Path,
-    control: &mut Client,
-    workers: Vec<Client>,
+    daemon: &Daemon,
     incoming: Receiver<std::io::Result<String>>,
     idle: Duration,
+    workers_per_lane: usize,
 ) -> Result<()> {
-    let (bulk, bulk_rx) = crossbeam_channel::bounded::<Job>(32);
-    let (fast, fast_rx) = crossbeam_channel::bounded::<Job>(32);
+    let mut control = Overlay::new();
+    let (bulk, bulk_rx) = crossbeam_channel::bounded::<Job>(QUEUE_SIZE);
+    let (fast, fast_rx) = crossbeam_channel::bounded::<Job>(QUEUE_SIZE);
     let (done, completed) = crossbeam_channel::unbounded();
-    for (i, mut client) in workers.into_iter().enumerate() {
-        let rx = if i < 2 { fast_rx.clone() } else { bulk_rx.clone() };
-        let root = root.to_owned();
-        let done = done.clone();
-        std::thread::spawn(move || {
-            for job in rx {
-                job.execute(&mut client, &root);
-                let _ = done.send(());
-            }
-        });
+    for lane in [&fast_rx, &bulk_rx] {
+        for _ in 0..workers_per_lane {
+            let daemon = daemon.clone();
+            let rx = lane.clone();
+            let root = root.to_owned();
+            let done = done.clone();
+            std::thread::spawn(move || {
+                let mut overlay = Overlay::new();
+                for job in rx {
+                    job.execute(&daemon, &mut overlay, &root);
+                    let _ = done.send(());
+                }
+            });
+        }
     }
     let mut active = 0usize;
     loop {
@@ -137,18 +124,10 @@ pub(super) fn listen(
             reply(&dir, Ok(json!({"stopping":true})));
             break;
         }
-        if args == json!(["status"]) {
-            let result = request(control, "jabar/status", json!({})).map(|mut state| {
-                state["daemonPid"] = json!(std::process::id());
-                state
-            });
-            reply(&dir, result);
-            continue;
-        }
         let job = Job { dir, args };
         let lane = match job.route() {
             DaemonRoute::Control => {
-                job.execute(control, root);
+                job.execute(daemon, &mut control, root);
                 continue;
             }
             DaemonRoute::Interactive => &fast,
@@ -171,8 +150,19 @@ mod tests {
     fn control_requests_bypass_both_full_transport_queues() {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path();
-        let (connection, server) = Connection::memory();
-        let (mut control, _) = connect(connection);
+        let abs = paths::AbsPathBuf::try_from(root.to_str().unwrap()).unwrap();
+        fs::write(root.join("A.java"), "class A {}").unwrap();
+        let mut config = jabar_server::config::Config::default();
+        config.index.mode = jabar_server::config::Mode::Native;
+        let (daemon, worker) = Daemon::start(abs, config);
+        let mut overlay = Overlay::new();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while daemon.call(&mut overlay, "jabar/status", json!({})).unwrap().result.unwrap()["startupState"]
+            != "ready"
+        {
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(10));
+        }
         let (tx, rx) = crossbeam_channel::unbounded();
         let enqueue = |key: &str, args: Value, count: usize| {
             let name = format!("query-{key}");
@@ -183,24 +173,18 @@ mod tests {
                 tx.send(Ok(name.clone())).unwrap();
             }
         };
-        // With no consumers, the 33rd request in each queue must fail.
-        enqueue("outline", json!(["outline", "A.java"]), 33);
-        enqueue("search", json!(["symbol", "get", "--all"]), 33);
-        enqueue("status", json!({"request":{"method":"jabar/status","params":{}}}), 1);
+        let shared = |method| json!({"request":{"id":5,"method":method,"params":{}},"open":[],"stale":[],"utf8":true});
+        // With no consumers, each queue fills deterministically.
+        enqueue("outline", json!(["outline", "A.java"]), QUEUE_SIZE + 1);
+        enqueue("search", json!(["symbol", "get", "--all"]), QUEUE_SIZE + 1);
+        enqueue("cli-status", json!(["status"]), 1);
+        enqueue("status", shared("jabar/status"), 1);
         enqueue("reindex", json!(["reindex"]), 1);
-        enqueue("shared-reindex", json!({"request":{"method":"jabar/reindex","params":{}}}), 1);
+        enqueue("shared-reindex", shared("jabar/reindex"), 1);
         enqueue("stop", json!(["stop"]), 1);
-        std::thread::spawn(move || {
-            while let Ok(Message::Request(req)) = server.receiver.recv() {
-                let method = if req.method == "jabar/shared" {
-                    req.params["request"]["method"].clone()
-                } else {
-                    json!(req.method)
-                };
-                server.sender.send(Response::new_ok(req.id, method).into()).unwrap();
-            }
-        });
-        listen(root, &root.join("pipe"), &mut control, vec![], rx, Duration::ZERO).unwrap();
+        listen(root, &root.join("pipe"), &daemon, rx, Duration::ZERO, 0).unwrap();
+        daemon.stop().unwrap();
+        worker.join().unwrap().unwrap();
         let result = |key: &str| -> Result<Value, String> {
             serde_json::from_slice(&fs::read(root.join(format!("query-{key}/result"))).unwrap())
                 .unwrap()
@@ -208,8 +192,9 @@ mod tests {
         for key in ["outline", "search"] {
             assert!(result(key).unwrap_err().contains("queue is full"));
         }
-        assert_eq!(result("status").unwrap()["result"], "jabar/status");
-        assert_eq!(result("reindex").unwrap(), "jabar/reindex");
-        assert_eq!(result("shared-reindex").unwrap()["result"], "jabar/reindex");
+        assert_eq!(result("cli-status").unwrap()["daemonPid"], std::process::id());
+        assert_eq!(result("status").unwrap()["result"]["positionEncoding"], "utf-8");
+        assert_eq!(result("reindex").unwrap()["scheduled"], true);
+        assert_eq!(result("shared-reindex").unwrap()["result"]["scheduled"], true);
     }
 }
