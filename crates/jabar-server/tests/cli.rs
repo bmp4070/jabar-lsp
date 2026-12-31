@@ -529,13 +529,24 @@ fn a_running_source_daemon_adopts_new_shards() {
 #[test]
 fn stale_filtering_preserves_pages_and_restores_declarations() {
     let root = fanout();
-    // Source-only symbols can now arrive before the compiler generation.
+    run(&root, &["start", "--mode", "hybrid"]);
+    wait_for_hybrid(&root);
     assert_eq!(run(&root, &["references", "src/Target.java", "0", "27"])["total"], 103);
+    let revision = || run(&root, &["status"])["native"]["revision"].as_i64().unwrap();
+    let wait_for_symbol = |previous, name: &str| {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while revision() <= previous || run(&root, &["symbol", name])[0]["name"] != name {
+            assert!(Instant::now() < deadline, "source update for {name} did not settle");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    };
     let caller = root.path().join("src/Caller000.java");
     let original = std::fs::read(&caller).unwrap();
     let first = run(&root, &["symbol", "Caller000"]);
     assert_eq!(first[0]["name"], "Caller000");
+    let before_edit = revision();
     std::fs::write(&caller, "class Changed {}").unwrap();
+    wait_for_symbol(before_edit, "Changed");
     let page =
         run(&root, &["references", "src/Target.java", "0", "27", "--extended", "--limit", "1"]);
     assert_eq!(page["staleResultsSuppressed"], 1);
@@ -556,7 +567,9 @@ fn stale_filtering_preserves_pages_and_restores_declarations() {
     assert_eq!(next["total"], 102);
     assert_ne!(page["results"], next["results"]);
     assert_eq!(run(&root, &["symbol", "Caller000"]), json!([]));
+    let before_restore = revision();
     std::fs::write(&caller, original).unwrap();
+    wait_for_symbol(before_restore, "Caller000");
     assert_eq!(run(&root, &["symbol", "Caller000"]), first);
     assert_eq!(run(&root, &["status"])["staleDocuments"], 0);
     run(&root, &["stop"]);
