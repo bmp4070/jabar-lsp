@@ -70,9 +70,9 @@ Equal-range cursor ties use the earliest symbol occurrence across all runs.
 The server can use a full snapshot during migration. Explicit index loads
 and hand-dropped shard directories continue to use memory.
 
-`jabar/status` reports `indexBackend` (`sqlite`, `memory`, or `none`).
-`indexLoaded` covers both backends. The legacy `definitionIndexLoaded`
-flag indicates that SQLite is active.
+`jabar/status` reports `indexBackend` (`sqlite`, `memory`, `native`, or `none`).
+`indexLoaded` includes the native backend during compiler startup. The legacy
+`definitionIndexLoaded` flag indicates that SQLite is active.
 
 Per-file occurrences and per-segment references use local dictionaries.
 Separate rows store declaration metadata, file outlines and implementors.
@@ -183,8 +183,10 @@ current.
    validate SQLite, then try `index.bin` on a miss. A double miss uses
    shard discovery on that worker. `jabar/status` exposes `indexLoading`,
    `startupState`, and `startupError`. Index-dependent requests arriving during
-   startup wait for an available generation, subject to the bounded queue and
-   client timeout. If no usable index is found, requests fail explicitly.
+   startup wait for their backend, subject to the bounded queue and
+   client timeout. In hybrid and auto modes a separate source worker publishes
+   declarations while the compiler loads. Outlines can parse a file directly.
+   Requests that need an unavailable backend fail explicitly.
 2. Cached sessions now avoid the recursive `bazel-bin` watch and use bounded
    periodic reconciliation. Add a watch on a small build-published manifest or
    generation pointer, or an explicit refresh trigger, to reduce detection

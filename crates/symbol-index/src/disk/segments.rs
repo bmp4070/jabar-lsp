@@ -302,7 +302,7 @@ fn overlaps(
                 }
             }
         }
-        dbs.push(db);
+        dbs.push(Mutex::new(db));
     }
     for (path, parts) in repeated {
         let mut sites = HashSet::new();
@@ -315,6 +315,8 @@ fn overlaps(
                     continue;
                 }
                 let (row, bytes): (u32, Vec<u8>) = db
+                    .lock()
+                    .map_err(|_| Error::InvalidFormat)?
                     .prepare_cached("SELECT id,payload FROM definitions WHERE symbol=?1")?
                     .query_row([&d.symbol], |r| Ok((r.get(0)?, r.get(1)?)))?;
                 let all: Vec<Definition> = navigation::decode(&bytes)?;

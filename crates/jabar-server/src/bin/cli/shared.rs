@@ -11,22 +11,18 @@ use jabar_server::documents::Documents;
 use jabar_server::line_index::PositionEncoding;
 use jabar_server::server::SharedQuery;
 use jabar_server::uri;
-use lsp_server::{Connection, ErrorCode, Message, Notification, Request, Response};
+use lsp_server::{ErrorCode, Message, Notification, Request, Response};
 use lsp_types::{InitializeParams, TextDocumentItem, Url};
 use serde_json::{Value, json};
 
 use super::{WAIT, discover, exchange, options, pipe_path, workspace_uri};
 
-pub(super) fn forward(client: &Connection, params: Value) -> Result<Value> {
-    client.sender.send(Request::new(1.into(), "jabar/shared".into(), params).into())?;
-    loop {
-        if let Message::Response(response) = client.receiver.recv()? {
-            if response.error.as_ref().is_some_and(|e| e.message == WAIT) {
-                bail!(WAIT);
-            }
-            return Ok(serde_json::to_value(response)?);
-        }
+pub(super) fn forward(client: &mut super::Client<'_>, params: Value) -> Result<Value> {
+    let response = client.call("jabar/shared", params)?;
+    if response.error.as_ref().is_some_and(|e| e.message == WAIT) {
+        bail!(WAIT);
     }
+    Ok(serde_json::to_value(response)?)
 }
 
 #[derive(Default)]

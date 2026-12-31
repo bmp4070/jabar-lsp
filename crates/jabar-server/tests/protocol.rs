@@ -231,24 +231,24 @@ fn definition_cache_is_published_and_corruption_falls_back_to_shards() {
         thread::sleep(Duration::from_millis(20));
     }
     harness.shutdown();
-    // Restart without a snapshot. The first indexed request must be served
-    // by the SQLite generation, even before background reconciliation.
+    // Restart without a snapshot. Ask for a definition first so the request
+    // requires the SQLite generation even when native symbols publish first.
     let snapshot = root.join(".jabar/index/cache/CURRENT");
     if snapshot.is_file() {
         std::fs::rename(&snapshot, snapshot.with_extension("saved")).unwrap();
     }
     let mut warm = Harness::start(Some(&uri), utf8_client());
+    let pos = json!({"textDocument":{"uri":doc},"position":{"line":1,"character":1},"context":{"includeDeclaration":true}});
+    let id = warm.send_request("textDocument/definition", pos.clone());
+    assert_eq!(warm.expect_ok(id)["uri"], doc);
     let id = warm.send_request("workspace/symbol", json!({"query":"foo"}));
     assert_eq!(warm.expect_ok(id).as_array().unwrap().len(), 1);
     let status = warm.status();
     assert_eq!(status["indexBackend"], "sqlite");
     assert_eq!(status["indexedDefinitions"], 1);
     assert_eq!(status["indexLoaded"], true);
-    let pos = json!({"textDocument":{"uri":doc},"position":{"line":1,"character":1},"context":{"includeDeclaration":true}});
     let id = warm.send_request("jabar/references", pos.clone());
     assert_eq!(warm.expect_ok(id)["total"], 2);
-    let id = warm.send_request("textDocument/definition", pos.clone());
-    assert_eq!(warm.expect_ok(id)["uri"], doc);
     let id = warm.send_request("textDocument/hover", pos.clone());
     assert!(!warm.expect_ok(id).is_null());
     let id = warm.send_request("textDocument/documentSymbol", pos);
@@ -581,5 +581,36 @@ fn reference_pages_preserve_ranking_and_expire_on_reload() {
     harness.expect_ok(id);
     let id = harness.send_request("jabar/references", params);
     assert_eq!(harness.expect_err(id).code, lsp_server::ErrorCode::ContentModified as i32);
+    harness.shutdown();
+}
+
+#[cfg(unix)]
+#[test]
+fn native_symbols_preserve_workspace_alias_but_reject_links_inside_the_cache() {
+    let temp = tempfile::tempdir().unwrap();
+    let real = temp.path().join("real");
+    let alias = temp.path().join("alias");
+    std::fs::create_dir_all(real.join("workspace")).unwrap();
+    std::os::unix::fs::symlink(&real, &alias).unwrap();
+    let root = alias.join("workspace");
+    std::fs::write(root.join("Foo.java"), "class Foo {}").unwrap();
+    let uri = lsp_types::Url::from_directory_path(&root).unwrap();
+    let mut harness = Harness::start_with_options(
+        Some(uri.as_str()),
+        default_client(),
+        json!({"index":{"mode":"hybrid"}}),
+    );
+    let id = harness.send_request("workspace/symbol", json!({"query":"Foo"}));
+    let symbols = harness.expect_ok(id);
+    assert_eq!(symbols[0]["location"]["uri"], uri.join("Foo.java").unwrap().as_str());
+
+    // Redirecting a child to the exact same database must still fail.
+    let cache = root.join(".jabar/index/native");
+    let moved = root.join(".jabar/index/moved");
+    std::fs::rename(&cache, &moved).unwrap();
+    std::os::unix::fs::symlink(&moved, &cache).unwrap();
+    let id = harness.send_request("workspace/symbol", json!({"query":"Foo"}));
+    let error = harness.expect_err(id);
+    assert!(error.message.contains("unsafe workspace path"), "{error:?}");
     harness.shutdown();
 }
