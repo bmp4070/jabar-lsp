@@ -113,7 +113,7 @@ impl Server {
         let keys = self.reference_cursor_keys.clone();
         let epoch = self.cache_epoch.load(Ordering::SeqCst);
         let telemetry = self.telemetry.clone();
-        let startup = self.startup_running;
+        let startup = self.startup.loading();
         let refresh = self.refresh_running;
         let loading = self.explicit_load_running;
         Box::new(move |worker, failures| {
@@ -130,7 +130,7 @@ impl Server {
             worker.reference_cursor_keys = keys;
             worker.cache_epoch.store(epoch, Ordering::SeqCst);
             worker.telemetry = telemetry;
-            worker.startup_running = startup;
+            worker.startup = if startup { Startup::Loading } else { Startup::Ready };
             worker.refresh_running = refresh;
             worker.explicit_load_running = loading;
             worker.daemon_request(request, Some(failures));

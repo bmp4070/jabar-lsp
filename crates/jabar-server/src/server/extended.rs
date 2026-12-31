@@ -266,7 +266,7 @@ impl Server {
         answer: &mut QueryResult,
     ) -> Result<(), RequestError> {
         if !(self.has_index() || op == Operation::Outline && self.direct_outline()) {
-            answer.status = if self.startup_running {
+            answer.status = if self.startup.loading() {
                 QueryStatus::IndexLoading
             } else {
                 QueryStatus::IndexUnavailable
@@ -324,7 +324,7 @@ impl Server {
         };
         page.set(answer, &self.reference_cursor_keys, rows, total, false);
         self.declaration_evidence(answer, source_count);
-        if self.startup_running && self.index.is_none() && self.sqlite.is_none() {
+        if self.startup.loading() && self.index.is_none() && self.sqlite.is_none() {
             answer
                 .warnings
                 .push("Compiler index is loading. Showing source declarations only".into());

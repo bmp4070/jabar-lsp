@@ -231,24 +231,24 @@ fn definition_cache_is_published_and_corruption_falls_back_to_shards() {
         thread::sleep(Duration::from_millis(20));
     }
     harness.shutdown();
-    // Restart without a snapshot. The first indexed request must be served
-    // by the SQLite generation, even before background reconciliation.
+    // Restart without a snapshot. Ask for a definition first so the request
+    // requires the SQLite generation even when native symbols publish first.
     let snapshot = root.join(".jabar/index/cache/CURRENT");
     if snapshot.is_file() {
         std::fs::rename(&snapshot, snapshot.with_extension("saved")).unwrap();
     }
     let mut warm = Harness::start(Some(&uri), utf8_client());
+    let pos = json!({"textDocument":{"uri":doc},"position":{"line":1,"character":1},"context":{"includeDeclaration":true}});
+    let id = warm.send_request("textDocument/definition", pos.clone());
+    assert_eq!(warm.expect_ok(id)["uri"], doc);
     let id = warm.send_request("workspace/symbol", json!({"query":"foo"}));
     assert_eq!(warm.expect_ok(id).as_array().unwrap().len(), 1);
     let status = warm.status();
     assert_eq!(status["indexBackend"], "sqlite");
     assert_eq!(status["indexedDefinitions"], 1);
     assert_eq!(status["indexLoaded"], true);
-    let pos = json!({"textDocument":{"uri":doc},"position":{"line":1,"character":1},"context":{"includeDeclaration":true}});
     let id = warm.send_request("jabar/references", pos.clone());
     assert_eq!(warm.expect_ok(id)["total"], 2);
-    let id = warm.send_request("textDocument/definition", pos.clone());
-    assert_eq!(warm.expect_ok(id)["uri"], doc);
     let id = warm.send_request("textDocument/hover", pos.clone());
     assert!(!warm.expect_ok(id).is_null());
     let id = warm.send_request("textDocument/documentSymbol", pos);

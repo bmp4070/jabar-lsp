@@ -614,6 +614,35 @@ fn bazel_index_dir(root: &AbsPath, config: &Config) -> Option<paths::Utf8PathBuf
     }
 }
 
+enum Startup {
+    Unavailable,
+    Loading,
+    Ready,
+    NoIndex,
+    Failed(String),
+    Superseded,
+    Cancelled,
+}
+
+impl Startup {
+    fn loading(&self) -> bool {
+        matches!(self, Self::Loading)
+    }
+
+    fn status(&self) -> (&'static str, Option<String>) {
+        let state = match self {
+            Self::Unavailable => "unavailable",
+            Self::Loading => "loading",
+            Self::Ready => "ready",
+            Self::NoIndex => "no-index",
+            Self::Failed(error) => return ("failed", Some(error.clone())),
+            Self::Superseded => "superseded",
+            Self::Cancelled => "cancelled",
+        };
+        (state, None)
+    }
+}
+
 pub struct Server {
     sender: Sender<Message>,
     encoding: PositionEncoding,
@@ -677,10 +706,7 @@ pub struct Server {
     startup_tx: Sender<StartupResult>,
     startup_rx: Receiver<StartupResult>,
     native_rx: Receiver<SourceIndex>,
-    native_grace: Receiver<Instant>,
-    startup_running: bool,
-    startup_state: &'static str,
-    startup_error: Option<String>,
+    startup: Startup,
     source: Option<SourceIndex>,
     observations: Arc<Observations>,
     coverage: Option<Arc<build_model::BuildCoverage>>,
@@ -795,32 +821,24 @@ impl Server {
         scope: Vec<String>,
         work: impl FnOnce() -> Result<StartupOutcome, String> + Send + 'static,
     ) {
-        if self.startup_running || self.refresh_running || self.explicit_load_running {
+        if self.index_loading() {
             return;
         }
         self.refresh_revision = self.refresh_revision.wrapping_add(1);
         let revision = self.refresh_revision;
         let tx = self.startup_tx.clone();
-        self.startup_running = true;
-        self.startup_state = "loading";
-        self.startup_error = None;
+        self.startup = Startup::Loading;
         let timer = crate::bench::start();
         let root = self.workspace_root.clone();
         let config = self.config.clone();
         // Publish the first native batch independently of compiler discovery,
-        // cache construction, Bazel builds and observation hashing. Auto gives
-        // fast compiler hits a short chance to supply a mixed first page.
+        // cache construction, Bazel builds and observation hashing.
         let native = if self.source.is_none()
             && matches!(config.index.mode, Mode::Hybrid | Mode::Auto)
             && let Some(root) = root.clone()
         {
             let (send, receive) = crossbeam_channel::bounded(1);
             self.native_rx = receive;
-            self.native_grace = crossbeam_channel::after(if config.index.mode == Mode::Auto {
-                Duration::from_millis(150)
-            } else {
-                Duration::ZERO
-            });
             let options = config.index.native.clone();
             Some(std::thread::spawn(move || {
                 match SourceIndex::start(Path::new(root.as_str()), &options) {
@@ -916,22 +934,20 @@ impl Server {
     }
 
     fn on_startup_result(&mut self, result: StartupResult) {
-        if !self.startup_running || result.revision != self.refresh_revision {
-            if self.startup_running {
-                self.startup_running = false;
-                self.startup_state = "superseded";
+        if !self.startup.loading() || result.revision != self.refresh_revision {
+            if self.startup.loading() {
+                self.startup = Startup::Superseded;
             }
-            self.clear_native_startup();
+            self.native_rx = crossbeam_channel::never();
             self.retire_startup_outcome(result.outcome);
             self.finish_startup_requests();
             return;
         }
-        self.startup_running = false;
         self.coverage = result.coverage.map(Arc::new);
         if let Ok(index) = self.native_rx.try_recv() {
             self.source = Some(index);
         }
-        self.clear_native_startup();
+        self.native_rx = crossbeam_channel::never();
         match result.outcome {
             StartupOutcome::Loaded { discovered, watcher } => {
                 tracing::info!(
@@ -948,7 +964,7 @@ impl Server {
                 let stale_during_startup = self.stale_documents.clone();
                 self.adopt_discovered(*discovered, watcher, result.observations);
                 self.stale_documents.extend(stale_during_startup);
-                self.startup_state = "ready";
+                self.startup = Startup::Ready;
             }
             StartupOutcome::Sqlite { hit, watcher } => {
                 self.index_dir = Some(
@@ -973,7 +989,7 @@ impl Server {
                 );
                 self.stale_documents.extend(stale_during_startup);
                 self.install_watcher(watcher);
-                self.startup_state = "ready";
+                self.startup = Startup::Ready;
                 if !verified {
                     self.schedule_index_refresh(false, false);
                 }
@@ -982,17 +998,16 @@ impl Server {
                 if self.source.is_none() {
                     self.source = Some(*index);
                 }
-                self.startup_state = "ready";
+                self.startup = Startup::Ready;
             }
-            StartupOutcome::NoIndex if self.source.is_some() => self.startup_state = "ready",
+            StartupOutcome::NoIndex if self.source.is_some() => self.startup = Startup::Ready,
             StartupOutcome::NoIndex => {
-                self.startup_state = "no-index";
+                self.startup = Startup::NoIndex;
                 tracing::info!("no index found; run the SCIP aspect or call `jabar/loadIndex`");
             }
             StartupOutcome::Failed(error) => {
                 tracing::warn!(%error, "startup index load failed");
-                self.startup_state = "failed";
-                self.startup_error = Some(error);
+                self.startup = Startup::Failed(error);
             }
         }
         self.schedule_queued_refresh();
@@ -1005,16 +1020,10 @@ impl Server {
         }
     }
 
-    fn clear_native_startup(&mut self) {
-        self.native_rx = crossbeam_channel::never();
-        self.native_grace = crossbeam_channel::never();
-    }
-
     fn cancel_startup(&mut self) {
-        self.clear_native_startup();
-        if self.startup_running {
-            self.startup_running = false;
-            self.startup_state = "cancelled";
+        self.native_rx = crossbeam_channel::never();
+        if self.startup.loading() {
+            self.startup = Startup::Cancelled;
             self.refresh_revision = self.refresh_revision.wrapping_add(1);
         }
     }
@@ -1099,10 +1108,7 @@ impl Server {
             startup_tx,
             startup_rx,
             native_rx: crossbeam_channel::never(),
-            native_grace: crossbeam_channel::never(),
-            startup_running: false,
-            startup_state: "unavailable",
-            startup_error: None,
+            startup: Startup::Unavailable,
             source: None,
             observations: Default::default(),
             coverage: None,
@@ -1145,7 +1151,6 @@ impl Server {
             crossbeam_channel::never()
         };
         let mut last_beat = std::time::Instant::now();
-        let mut native_enabled = false;
         loop {
             // The watcher channel is swapped in as the index is loaded, so it is
             // re-read each turn rather than captured once. `never()` parks the
@@ -1154,8 +1159,6 @@ impl Server {
                 Some(watcher) => watcher.receiver().clone(),
                 None => crossbeam_channel::never(),
             };
-            let native_rx =
-                if native_enabled { self.native_rx.clone() } else { crossbeam_channel::never() };
             let message = crossbeam_channel::select! {
                 recv(connection.receiver) -> message => match message {
                     Ok(message) => message,
@@ -1192,23 +1195,15 @@ impl Server {
                     }
                     continue;
                 },
-                recv(self.native_grace) -> _ => {
-                    // Wait for native independently if it was slower than the grace period.
-                    self.native_grace = crossbeam_channel::never();
-                    native_enabled = true;
-                    continue;
-                },
-                recv(native_rx) -> result => {
-                    self.clear_native_startup();
-                    native_enabled = false;
-                    if let Ok(index) = result && self.startup_running {
+                recv(self.native_rx) -> result => {
+                    self.native_rx = crossbeam_channel::never();
+                    if let Ok(index) = result && self.startup.loading() {
                         self.source = Some(index);
                         self.finish_startup_requests();
                     }
                     continue;
                 },
                 recv(self.startup_rx) -> result => {
-                    native_enabled = false;
                     if let Ok(result) = result {
                         self.on_startup_result(result);
                     }
@@ -1444,7 +1439,7 @@ impl Server {
         changed: bool,
         work: impl FnOnce() -> std::io::Result<RefreshWork> + Send + 'static,
     ) {
-        if self.explicit_load_running || self.startup_running {
+        if self.explicit_load_running || self.startup.loading() {
             if changed {
                 self.refresh_again = true;
             }
@@ -1762,6 +1757,10 @@ impl Server {
         self.index.clone().ok_or_else(|| self.index_not_ready())
     }
 
+    fn index_loading(&self) -> bool {
+        self.startup.loading() || self.refresh_running || self.explicit_load_running
+    }
+
     fn has_index(&self) -> bool {
         self.index.is_some() || self.sqlite.is_some() || self.source.is_some()
     }
@@ -1779,7 +1778,7 @@ impl Server {
 
     fn waits_for_startup(&self, request: &Request) -> bool {
         if self.shutdown_requested
-            || !self.startup_running
+            || !self.startup.loading()
             || self.index.is_some()
             || self.sqlite.is_some()
             || !is_index_query(&request.method)
@@ -1803,7 +1802,7 @@ impl Server {
     }
 
     fn direct_outline(&self) -> bool {
-        self.startup_running
+        self.startup.loading()
             && matches!(self.config.index.mode, Mode::Hybrid | Mode::Auto)
             && self.index.is_none()
             && self.sqlite.is_none()
@@ -2013,7 +2012,7 @@ impl Server {
         if self.workspace_root.is_none() {
             return Err(self.index_not_ready());
         }
-        if self.startup_running || self.refresh_running || self.explicit_load_running {
+        if self.index_loading() {
             return Err(RequestError::new(
                 ErrorCode::RequestFailed,
                 "another index operation is running".into(),
@@ -2329,7 +2328,7 @@ impl Server {
         request_id: RequestId,
         work: impl FnOnce() -> Result<ExplicitGeneration, RequestError> + Send + 'static,
     ) -> Result<(), RequestError> {
-        if self.refresh_running || self.explicit_load_running || self.startup_running {
+        if self.index_loading() {
             return Err(RequestError::new(
                 ErrorCode::RequestFailed,
                 "another index generation is already loading; retry when it completes".to_owned(),
@@ -3061,8 +3060,7 @@ impl Server {
     }
 
     fn index_not_ready(&self) -> RequestError {
-        let message = if self.startup_running || self.refresh_running || self.explicit_load_running
-        {
+        let message = if self.index_loading() {
             "IndexNotReady: symbol index is loading; retry after jabar/status reports indexLoaded"
         } else {
             "IndexNotReady: no symbol index is loaded; run the SCIP aspect and call `jabar/loadIndex`"
@@ -3261,6 +3259,7 @@ impl Server {
     }
 
     fn status(&self) -> Status {
+        let (startup_state, startup_error) = self.startup.status();
         let stale_count = self.external_stale.lock().unwrap().len() + self.stale_documents.len();
         Status {
             workspace_root: self.workspace_root.as_ref().map(|r| r.as_str().to_owned()),
@@ -3296,11 +3295,9 @@ impl Server {
                 "none"
             },
             definition_index_loaded: self.sqlite.is_some(),
-            index_loading: self.startup_running
-                || self.refresh_running
-                || self.explicit_load_running,
-            startup_state: self.startup_state,
-            startup_error: self.startup_error.clone(),
+            index_loading: self.index_loading(),
+            startup_state,
+            startup_error,
             watching: self.watcher.is_some(),
             index_cache_loaded: self.cache_hit,
             shards_verified: self.shards_verified,
@@ -3437,7 +3434,7 @@ mod startup_cache_tests {
         let outside = tempfile::tempdir().unwrap();
         let uri = lsp_types::Url::from_file_path(outside.path().join("Outside.java")).unwrap();
         let mut server = server_at(root.path());
-        server.startup_running = true;
+        server.startup = Startup::Loading;
         let error =
             server.document_symbols(serde_json::json!({"textDocument":{"uri":uri}})).unwrap_err();
         assert_eq!(error.code as i32, ErrorCode::InvalidParams as i32);
@@ -3468,7 +3465,7 @@ mod startup_cache_tests {
         let (connection, client) = Connection::memory();
         let abs = AbsPathBuf::try_from(root.to_str().unwrap()).unwrap();
         let mut server = Server::new(connection.sender, PositionEncoding::Utf16, Some(abs));
-        server.startup_running = true;
+        server.startup = Startup::Loading;
         server.refresh_revision = 7;
         let source_uri = lsp_types::Url::from_file_path(&source).unwrap();
         let params = serde_json::json!({"textDocument":{"uri":source_uri},"position":{"line":0,"character":7}});
@@ -3531,7 +3528,7 @@ mod startup_cache_tests {
         let (connection, client) = Connection::memory();
         let root = AbsPathBuf::try_from(temp.path().to_str().unwrap()).unwrap();
         let mut server = Server::new(connection.sender, PositionEncoding::Utf16, Some(root));
-        server.startup_running = true;
+        server.startup = Startup::Loading;
         server.on_request(Request::new(
             RequestId::from(1),
             "workspace/symbol".into(),
@@ -3539,20 +3536,20 @@ mod startup_cache_tests {
         ));
         assert!(client.receiver.try_recv().is_err());
         server.index = Some(Arc::new(test_index()));
-        server.startup_running = false;
+        server.startup = Startup::NoIndex;
         server.finish_startup_requests();
         let Message::Response(response) = client.receiver.try_recv().unwrap() else { panic!() };
         assert_eq!(response.id, RequestId::from(1));
         assert!(!response.result.unwrap().as_array().unwrap().is_empty());
 
         server.index = None;
-        server.startup_running = true;
+        server.startup = Startup::Loading;
         server.on_request(Request::new(
             RequestId::from(2),
             "workspace/symbol".into(),
             serde_json::json!({"query":"Foo"}),
         ));
-        server.startup_running = false;
+        server.startup = Startup::NoIndex;
         server.finish_startup_requests();
         let Message::Response(response) = client.receiver.try_recv().unwrap() else { panic!() };
         assert!(response.error.unwrap().message.contains("no symbol index"));
@@ -3562,7 +3559,7 @@ mod startup_cache_tests {
     fn queued_startup_request_can_be_cancelled() {
         let (connection, client) = Connection::memory();
         let mut server = Server::new(connection.sender, PositionEncoding::Utf16, None);
-        server.startup_running = true;
+        server.startup = Startup::Loading;
         server.on_request(Request::new(
             RequestId::from(1),
             "workspace/symbol".into(),

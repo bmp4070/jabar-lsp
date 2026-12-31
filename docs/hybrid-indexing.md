@@ -29,8 +29,8 @@ file. Both return scheduling acknowledgments. Check status for progress.
 ## Queries during startup and rescans
 
 Hybrid and auto start source discovery alongside compiler loading. An outline
-can use the open buffer or workspace file immediately. Auto gives the compiler
-up to 150 ms to supply a mixed first symbol page. During a longer startup,
+can use the open buffer or workspace file immediately. Both modes can return
+symbols as soon as the first source batch is available. During startup,
 `indexLoaded` can be true and `startupState` can still be `loading`. Check
 `indexBackend` for `sqlite` or `memory` when you need compiler results.
 Compiler-dependent operations and requests with `requireCompiler` or

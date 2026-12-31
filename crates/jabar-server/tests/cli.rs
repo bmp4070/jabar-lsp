@@ -702,7 +702,7 @@ fn hybrid_pages_count_off_page_native_matches_once() {
 }
 
 #[test]
-fn hybrid_answers_warm_declarations_while_compiler_discovery_is_blocked() {
+fn warm_declarations_are_available_while_compiler_discovery_is_blocked() {
     use std::os::unix::fs::PermissionsExt;
     let root = workspace();
     run(&root, &["start", "--mode", "native"]);
@@ -715,20 +715,22 @@ fn hybrid_answers_warm_declarations_while_compiler_discovery_is_blocked() {
     let opts = root.path().join("config.json");
     std::fs::write(&opts, json!({"bazel":bazel,"outputBase":root.path().join("base")}).to_string())
         .unwrap();
-    run(&root, &["start", opts.to_str().unwrap(), "--mode", "hybrid"]);
-    let started = Instant::now();
-    let outline = run(&root, &["outline", "src/Some File.java", "--extended"]);
-    assert_eq!(outline["results"][0]["name"], "Foo");
-    assert!(started.elapsed() < Duration::from_secs(1));
-    let symbol = run(&root, &["symbol", "Foo", "--extended"]);
-    assert_eq!(symbol["resolution"], "syntactic_declaration");
-    assert_eq!(symbol["coverage"]["state"], "partial");
-    assert_eq!(symbol["results"][0]["name"], "Foo");
-    let status = run(&root, &["status"]);
-    assert_eq!(status["startupState"], "loading");
-    assert_eq!(status["native"]["reused"], 1);
-    assert_eq!(status["indexBackend"], "native");
-    run(&root, &["stop"]);
+    for mode in ["hybrid", "auto"] {
+        run(&root, &["start", opts.to_str().unwrap(), "--mode", mode]);
+        let started = Instant::now();
+        let outline = run(&root, &["outline", "src/Some File.java", "--extended"]);
+        assert_eq!(outline["results"][0]["name"], "Foo");
+        assert!(started.elapsed() < Duration::from_secs(1));
+        let symbol = run(&root, &["symbol", "Foo", "--extended"]);
+        assert_eq!(symbol["resolution"], "syntactic_declaration");
+        assert_eq!(symbol["coverage"]["state"], "partial");
+        assert_eq!(symbol["results"][0]["name"], "Foo");
+        let status = run(&root, &["status"]);
+        assert_eq!(status["startupState"], "loading");
+        assert_eq!(status["native"]["reused"], 1);
+        assert_eq!(status["indexBackend"], "native");
+        run(&root, &["stop"]);
+    }
 }
 
 #[test]
