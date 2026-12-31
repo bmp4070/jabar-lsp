@@ -179,7 +179,10 @@ impl Segments {
         Self::build_with_target(path, dir, shards, previous, TARGET_BYTES, current)
     }
 
-    fn build_with_target(
+    /// [`Self::build`] with an explicit segment size. Exposed so tests can force
+    /// several segments from a handful of small shards.
+    #[doc(hidden)]
+    pub fn build_with_target(
         path: &Path,
         dir: &Path,
         shards: &[ShardMetadata],
