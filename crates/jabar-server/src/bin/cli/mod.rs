@@ -341,7 +341,10 @@ fn exchange(root: &Path, pipe: &Path, args: &Value, options: Option<&Value>) -> 
                 Err(e) if e.kind() == ErrorKind::NotFound => {}
                 Err(e) => return Err(e.into()),
             }
-            if delay >= Duration::from_millis(100)
+            // Stop removes the FIFO and releases the lock before acknowledging.
+            // Its private reply is still valid until the request deadline.
+            if command != Some("stop")
+                && delay >= Duration::from_millis(100)
                 && !same_daemon(pipe, &writer)
                 && !response.exists()
             {

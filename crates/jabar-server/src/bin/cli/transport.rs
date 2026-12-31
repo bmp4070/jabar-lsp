@@ -197,4 +197,23 @@ mod tests {
         assert_eq!(result("reindex").unwrap()["scheduled"], true);
         assert_eq!(result("shared-reindex").unwrap()["result"]["scheduled"], true);
     }
+
+    #[test]
+    fn stop_waits_for_the_acknowledgement_after_fifo_removal() {
+        let root = tempfile::tempdir().unwrap();
+        let pipe = root.path().join("workspace.fifo");
+        let listener = crate::cli::listen(&pipe).unwrap();
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let mut name = String::new();
+                BufReader::new(listener).read_line(&mut name).unwrap();
+                fs::remove_file(&pipe).unwrap();
+                // Hold the reply past the client's normal disconnect check.
+                std::thread::sleep(Duration::from_millis(300));
+                reply(&root.path().join(name.trim()), Ok(json!({"stopping":true})));
+            });
+            let result = exchange(root.path(), &pipe, &json!(["stop"]), None).unwrap();
+            assert_eq!(result["stopping"], true);
+        });
+    }
 }
