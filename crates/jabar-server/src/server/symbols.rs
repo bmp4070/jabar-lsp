@@ -90,14 +90,18 @@ impl Server {
         let mut checked = rustc_hash::FxHashMap::default();
         let root = Path::new(root.as_str());
         let (defs, total) = source
-            .search(query, limit, |path| {
+            .search(query, limit, |db, path| {
                 if hidden.contains(path) {
                     return false;
                 }
-                *checked.entry(path.to_owned()).or_insert_with(|| {
-                    (!self.observations.contains(path) || self.observations.stale(root, path))
-                        && source.matches_disk(root, path)
-                })
+                if let Some(&accepted) = checked.get(path) {
+                    return accepted;
+                }
+                let accepted = (!self.observations.contains(path)
+                    || self.observations.stale(root, path))
+                    && source.matches_disk(db, root, path);
+                checked.insert(path.to_owned(), accepted);
+                accepted
             })
             .map_err(|err| RequestError::new(ErrorCode::RequestFailed, err.to_string()))?;
         // Ownership is per file, including matches beyond this page.
@@ -132,8 +136,9 @@ impl Server {
             .as_ref()
             .map(|hit| hit.index.search_filtered(query, limit, verify))
             .transpose()?;
-        self.external_stale.retain(|path| !checked.contains(path));
-        self.external_stale.extend(stale.iter().cloned());
+        let mut external = self.external_stale.lock().unwrap();
+        external.retain(|path| !checked.contains(path));
+        external.extend(stale.iter().cloned());
         Ok(CompilerMatches { stale, disk })
     }
 

@@ -3,7 +3,7 @@
 use super::*;
 use crate::{Definition, StoredReference};
 use serde::de::DeserializeOwned;
-use std::{cell::OnceCell, collections::HashSet};
+use std::collections::HashSet;
 
 pub(super) const OUTLINE: u8 = 1;
 pub(super) const REFERENCES: u8 = 2;
@@ -21,7 +21,7 @@ pub(super) struct Names {
     sites: Vec<(u32, u32, u32, u32)>,
 }
 
-pub(super) type Catalog = OnceCell<Names>;
+pub(super) type Catalog = OnceLock<Names>;
 
 pub(super) fn rows<'a>(
     index: &'a SymbolIndex,
@@ -113,11 +113,13 @@ pub(super) fn decode<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, Error> {
 }
 
 pub(super) fn lookup<T: DeserializeOwned>(
-    db: &Connection,
+    db: &Mutex<Connection>,
     kind: u8,
     key: &str,
 ) -> Result<Option<T>, Error> {
     let bytes: Option<Vec<u8>> = db
+        .lock()
+        .map_err(|_| Error::InvalidFormat)?
         .prepare_cached("SELECT payload FROM navigation WHERE kind=?1 AND key=?2")?
         .query_row(params![kind, key], |r| r.get(0))
         .optional()?;
@@ -138,6 +140,8 @@ impl DiskDefinitionIndex {
         let mut result = Vec::new();
         for i in self.parts(symbol) {
             let bytes: Option<Vec<u8>> = self.db[i]
+                .lock()
+                .map_err(|_| Error::InvalidFormat)?
                 .prepare_cached("SELECT payload FROM definitions WHERE symbol=?1")?
                 .query_row([symbol], |r| r.get(0))
                 .optional()?;
@@ -172,6 +176,8 @@ impl DiskDefinitionIndex {
     fn first_seen(&self, symbol: &str) -> Result<(usize, u32), Error> {
         for (i, db) in self.db.iter().enumerate() {
             let ordinal: Option<u32> = db
+                .lock()
+                .map_err(|_| Error::InvalidFormat)?
                 .prepare_cached(
                     "SELECT ordinal FROM definitions WHERE symbol=?1
                  UNION ALL SELECT ordinal FROM navigation WHERE kind=?2 AND key=?1 LIMIT 1",
@@ -188,6 +194,7 @@ impl DiskDefinitionIndex {
     pub fn document_paths(&self) -> Result<Vec<String>, Error> {
         let mut paths = Vec::new();
         for db in &self.db {
+            let db = db.lock().map_err(|_| Error::InvalidFormat)?;
             let mut stmt = db.prepare("SELECT path FROM files")?;
             for path in stmt.query_map([], |r| r.get(0))? {
                 paths.push(path?);
@@ -201,6 +208,8 @@ impl DiskDefinitionIndex {
         let mut occurrences = Vec::new();
         for i in self.parts(path) {
             let bytes: Option<Vec<u8>> = self.db[i]
+                .lock()
+                .map_err(|_| Error::InvalidFormat)?
                 .prepare_cached("SELECT payload FROM files WHERE path=?1")?
                 .query_row([path], |r| r.get(0))
                 .optional()?;
@@ -269,7 +278,7 @@ impl DiskDefinitionIndex {
                         let cell = &self.paths[i];
                         if cell.get().is_none() {
                             let paths = lookup(db, PATHS, "")?.ok_or(Error::InvalidFormat)?;
-                            cell.set(paths).map_err(|_| Error::InvalidFormat)?;
+                            let _ = cell.set(paths); // Another reader may have populated this piece.
                         }
                         (cell.get().ok_or(Error::InvalidFormat)?, refs)
                     } else {
@@ -358,6 +367,8 @@ impl DiskDefinitionIndex {
 
     fn candidate(&self, part: usize, (row, site): (u32, u32)) -> Result<Definition, Error> {
         let bytes: Vec<u8> = self.db[part]
+            .lock()
+            .map_err(|_| Error::InvalidFormat)?
             .prepare_cached("SELECT payload FROM definitions WHERE id=?1")?
             .query_row([row], |r| r.get(0))?;
         let mut defs: Vec<Definition> = decode(&bytes)?;
@@ -397,7 +408,7 @@ impl DiskDefinitionIndex {
             let cell = &self.names[part];
             if cell.get().is_none() {
                 let names = lookup(db, NAMES, "")?.ok_or(Error::InvalidFormat)?;
-                cell.set(names).map_err(|_| Error::InvalidFormat)?;
+                let _ = cell.set(names); // Another reader may have populated this piece.
             }
             let names = cell.get().ok_or(Error::InvalidFormat)?;
 

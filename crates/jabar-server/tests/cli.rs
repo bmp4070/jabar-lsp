@@ -164,7 +164,7 @@ fn a_pending_lookup_does_not_block_status_and_respects_the_client_timeout() {
     let lookup = command(&root)
         .env("JABAR_OPTIONS", opts)
         .env("JABAR_TIMEOUT_SECS", "1")
-        .args(["symbol", "Foo"])
+        .args(["definition", "src/Some File.java", "1", "6"])
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
@@ -528,6 +528,8 @@ fn a_running_source_daemon_adopts_new_shards() {
 #[test]
 fn stale_filtering_preserves_pages_and_restores_declarations() {
     let root = fanout();
+    // Source-only symbols can now arrive before the compiler generation.
+    assert_eq!(run(&root, &["references", "src/Target.java", "0", "27"])["total"], 103);
     let caller = root.path().join("src/Caller000.java");
     let original = std::fs::read(&caller).unwrap();
     let first = run(&root, &["symbol", "Caller000"]);
@@ -599,7 +601,9 @@ fn mixed_pages_keep_native_evidence_and_strict_queries_reject_it() {
 #[test]
 fn cold_requests_wait_for_source_discovery() {
     let root = tempfile::tempdir().unwrap();
+    // Keep workspace discovery independent of neighboring test daemons.
     std::fs::create_dir(root.path().join("src")).unwrap();
+    std::fs::create_dir(root.path().join("src/.git")).unwrap();
     std::fs::write(root.path().join("src/A.java"), "class A {}").unwrap();
     assert_eq!(run(&root, &["coverage"])["source"]["indexed"], 1);
     run(&root, &["stop"]);
@@ -633,6 +637,16 @@ fn sqlite_search_filters_all_changed_files_before_pagination() {
 #[test]
 fn hybrid_pages_count_off_page_native_matches_once() {
     let root = fanout();
+    run(&root, &["start", "--mode", "hybrid"]);
+    let deadline = Instant::now() + Duration::from_secs(8);
+    loop {
+        let status = run(&root, &["status"]);
+        if status["indexBackend"] == "sqlite" && status["native"]["initialScanComplete"] == true {
+            break;
+        }
+        assert!(Instant::now() < deadline, "{status}");
+        std::thread::sleep(Duration::from_millis(20));
+    }
     let revision = run(&root, &["symbol", "Caller", "--limit", "1"]);
     assert_eq!(revision["total"], 103);
     let before = run(&root, &["status"])["native"]["revision"].as_i64().unwrap();
@@ -674,5 +688,118 @@ fn hybrid_pages_count_off_page_native_matches_once() {
             .len(),
         103
     );
+    run(&root, &["stop"]);
+}
+
+#[test]
+fn hybrid_answers_warm_declarations_while_compiler_discovery_is_blocked() {
+    use std::os::unix::fs::PermissionsExt;
+    let root = workspace();
+    run(&root, &["start", "--mode", "native"]);
+    assert_eq!(run(&root, &["symbol", "Foo"])[0]["name"], "Foo");
+    run(&root, &["stop"]);
+
+    let bazel = root.path().join("slow-bazel");
+    std::fs::write(&bazel, "#!/bin/sh\nsleep 3\nexit 1\n").unwrap();
+    std::fs::set_permissions(&bazel, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let opts = root.path().join("config.json");
+    std::fs::write(&opts, json!({"bazel":bazel,"outputBase":root.path().join("base")}).to_string())
+        .unwrap();
+    run(&root, &["start", opts.to_str().unwrap(), "--mode", "hybrid"]);
+    let started = Instant::now();
+    let outline = run(&root, &["outline", "src/Some File.java", "--extended"]);
+    assert_eq!(outline["results"][0]["name"], "Foo");
+    assert!(started.elapsed() < Duration::from_secs(1));
+    let symbol = run(&root, &["symbol", "Foo", "--extended"]);
+    assert_eq!(symbol["resolution"], "syntactic_declaration");
+    assert_eq!(symbol["coverage"]["state"], "partial");
+    assert_eq!(symbol["results"][0]["name"], "Foo");
+    let status = run(&root, &["status"]);
+    assert_eq!(status["startupState"], "loading");
+    assert_eq!(status["native"]["reused"], 1);
+    assert_eq!(status["indexBackend"], "native");
+    run(&root, &["stop"]);
+}
+
+#[test]
+fn a_negative_symbol_result_survives_reconciliation_and_restart() {
+    let root = workspace();
+    for _ in 0..2 {
+        run(&root, &["start", "--mode", "native"]);
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while run(&root, &["status"])["native"]["initialScanComplete"] != true {
+            assert!(Instant::now() < deadline);
+        }
+        // Pin the writer in its next reconciliation. Readers still have a
+        // complete WAL snapshot, making this assertion independent of scan speed.
+        let db = rusqlite::Connection::open(
+            root.path().join(".jabar/index/native/declarations-v3.sqlite"),
+        )
+        .unwrap();
+        db.execute_batch("BEGIN IMMEDIATE").unwrap();
+        run(&root, &["reindex"]);
+        while run(&root, &["status"])["native"]["scanning"] != true {
+            assert!(Instant::now() < deadline);
+        }
+        let result = run(&root, &["symbol", "Absent", "--extended"]);
+        assert_eq!(result["status"], "no_match");
+        assert_eq!(result["freshness"], "checking");
+        assert_eq!(result["coverage"]["state"], "partial");
+        assert_eq!(result["total"], 0);
+        db.execute_batch("ROLLBACK").unwrap();
+        run(&root, &["stop"]);
+    }
+}
+
+#[test]
+fn slow_enumeration_does_not_serialize_other_cli_clients() {
+    let root = fanout();
+    run(&root, &["start", "--mode", "scip"]);
+    assert_eq!(run(&root, &["symbol", "Caller", "--limit", "1"])["total"], 103);
+    let initial = run(&root, &["status"]);
+    let before = initial["health"]["ops"][0]["total"].as_u64().unwrap();
+    let mut slow = command(&root)
+        .args(["symbol", "Caller", "--all", "--limit", "1"])
+        .stdout(Stdio::null())
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        let status = run(&root, &["status"]);
+        assert_eq!(status["daemonPid"], initial["daemonPid"]);
+        if status["health"]["ops"][0]["total"].as_u64().unwrap() > before {
+            break;
+        }
+        assert!(Instant::now() < deadline);
+    }
+    let outline = run(&root, &["outline", "src/Caller000.java"]);
+    assert_eq!(outline[0]["name"], "Caller000");
+    assert!(slow.try_wait().unwrap().is_none(), "outline waited for full enumeration");
+    assert!(slow.wait().unwrap().success());
+    run(&root, &["stop"]);
+}
+
+#[test]
+fn bounded_native_search_preserves_ranking_across_pages() {
+    let root = workspace();
+    std::fs::write(
+        root.path().join("src/Methods.java"),
+        "class Methods { void target() {} void getZulu() {} void getAble() {} void get() {} }",
+    )
+    .unwrap();
+    run(&root, &["start", "--mode", "native"]);
+    for needle in ["GeT", "ge"] {
+        let first = run(&root, &["symbol", needle, "--limit", "2"]);
+        assert_eq!(first["total"], 4);
+        assert_eq!(first["results"][0]["name"], "get");
+        assert_eq!(first["results"][1]["name"], "getAble");
+        let next = run(
+            &root,
+            &["symbol", needle, "--limit", "2", "--cursor", first["nextCursor"].as_str().unwrap()],
+        );
+        assert_eq!(next["results"][0]["name"], "getZulu");
+        assert_eq!(next["results"][1]["name"], "target");
+        assert_eq!(next["truncated"], false);
+    }
     run(&root, &["stop"]);
 }

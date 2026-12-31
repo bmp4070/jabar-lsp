@@ -15,6 +15,8 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 pub(crate) mod shared;
+mod transport;
+use transport::Client;
 
 const HELP: &str = "jabar [--root DIR] COMMAND
   --shared                      Connect a stdio LSP client to the workspace daemon
@@ -237,9 +239,20 @@ fn exchange(root: &Path, pipe: &Path, args: &Value, options: Option<&Value>) -> 
     // Probe with a small status request while loading. A shared stdio
     // query may include several open files and should only cross twice.
     let mut probing = false;
-    let definition = args.pointer("/request/method").and_then(Value::as_str)
-        == Some("textDocument/definition")
-        || args.get(0).and_then(Value::as_str) == Some("definition");
+    let cli = args.as_array().map(Vec::as_slice).unwrap_or_default();
+    let command = cli.get(usize::from(args[0] == "explain")).and_then(Value::as_str);
+    let native_lookup = (matches!(command, Some("symbol" | "outline" | "--file"))
+        || matches!(
+            args.pointer("/request/method").and_then(Value::as_str),
+            Some("workspace/symbol" | "jabar/symbols" | "textDocument/documentSymbol")
+        )
+        || matches!(
+            args.pointer("/request/params/operation").and_then(Value::as_str),
+            Some("symbol" | "outline")
+        ))
+        && !cli.iter().any(|arg| arg == "--require-compiler" || arg == "--require-semantic")
+        && args["request"]["params"]["requireSemantic"] != true
+        && args["request"]["params"]["requireCompiler"] != true;
     let mutation = args.get(0).and_then(Value::as_str) == Some("reindex")
         || args.pointer("/request/method").and_then(Value::as_str) == Some("jabar/reindex");
     let status = json!(["status"]);
@@ -307,8 +320,11 @@ fn exchange(root: &Path, pipe: &Path, args: &Value, options: Option<&Value>) -> 
                     match result {
                         Ok(state) if probing => {
                             probing = state["startupState"] == "loading"
-                                && state["indexLoaded"] != true
-                                && !(definition && state["definitionIndexLoaded"] == true);
+                                && !(native_lookup && state["native"].is_object())
+                                && !matches!(
+                                    state["indexBackend"].as_str(),
+                                    Some("sqlite" | "memory")
+                                );
                             if probing {
                                 std::thread::sleep(Duration::from_millis(100));
                             }
@@ -408,6 +424,7 @@ fn serve(root: &Path, pipe: &Path, options: Value) -> Result<()> {
     lock.try_lock().context("workspace server already running")?;
     let listener = listen(pipe)?;
     let (client, server) = Connection::memory();
+    let (client, workers) = transport::connect(client);
     let worker = std::thread::spawn(move || jabar_server::server::run_daemon(server));
     let uri = Url::from_directory_path(root).map_err(|_| anyhow!("invalid workspace path"))?;
     request(
@@ -428,74 +445,30 @@ fn serve(root: &Path, pipe: &Path, options: Value) -> Result<()> {
             }
         }
     });
-    loop {
-        let name = if idle.is_zero() {
-            rx.recv()?
-        } else {
-            match rx.recv_timeout(idle) {
-                Ok(line) => line,
-                Err(crossbeam_channel::RecvTimeoutError::Timeout) => break,
-                Err(e) => return Err(e.into()),
-            }
-        }?;
-        if !name.starts_with("query-") || name.contains('/') {
-            continue;
-        }
-        let dir = pipe.parent().unwrap().join(name);
-        let mut stop = false;
-        let result = (|| -> Result<Value> {
-            let data = fs::read(dir.join("args"))?;
-            if data.first() == Some(&b'{') {
-                return shared::forward(&client, serde_json::from_slice(&data)?);
-            }
-            let args: Vec<String> = serde_json::from_slice(&data)?;
-            if matches!(args.as_slice(), [cmd] if cmd == "stop") {
-                stop = true;
-                return Ok(json!({"stopping":true}));
-            }
-            let mut result = query(&client, root, &args)?;
-            if matches!(args.as_slice(),[cmd] if cmd=="status") {
-                result["daemonPid"] = json!(std::process::id());
-            }
-            Ok(result)
-        })()
-        .map_err(|err| err.to_string());
-        let pending = dir.join("pending");
-        if fs::write(&pending, serde_json::to_vec(&result)?).is_ok() {
-            let _ = fs::rename(pending, dir.join("result"));
-        }
-        if stop {
-            break;
-        }
-    }
+    transport::listen(root, pipe, &client, workers, rx, idle)?;
     fs::remove_file(pipe)?;
     request(&client, "shutdown", Value::Null)?;
     notify(&client, "exit")?;
     worker.join().map_err(|_| anyhow!("LSP worker panicked"))?
 }
 
-fn notify(client: &Connection, method: &str) -> Result<()> {
+fn notify(client: &Client, method: &str) -> Result<()> {
     client.sender.send(Notification::new(method.to_owned(), json!({})).into())?;
     Ok(())
 }
 
-// The local listener serializes requests, so only one ID is outstanding.
-fn request(client: &Connection, method: &str, params: Value) -> Result<Value> {
-    client.sender.send(Request::new(1.into(), method.to_owned(), params).into())?;
-    loop {
-        if let Message::Response(response) = client.receiver.recv()? {
-            if let Some(error) = response.error {
-                if error.message == WAIT {
-                    bail!(WAIT);
-                }
-                bail!("{} (LSP {})", error.message, error.code);
-            }
-            return Ok(response.result.unwrap_or_default());
+fn request(client: &Client, method: &str, params: Value) -> Result<Value> {
+    let response = client.call(method, params)?;
+    if let Some(error) = response.error {
+        if error.message == WAIT {
+            bail!(WAIT);
         }
+        bail!("{} (LSP {})", error.message, error.code);
     }
+    Ok(response.result.unwrap_or_default())
 }
 
-fn query(client: &Connection, root: &Path, args: &[String]) -> Result<Value> {
+fn query(client: &Client, root: &Path, args: &[String]) -> Result<Value> {
     if let [cmd, flag, path] = args
         && cmd == "explain"
         && flag == "--file"
@@ -551,7 +524,7 @@ fn query(client: &Connection, root: &Path, args: &[String]) -> Result<Value> {
     }
 }
 
-fn navigation(client: &Connection, root: &Path, args: &[String], extended: bool) -> Result<Value> {
+fn navigation(client: &Client, root: &Path, args: &[String], extended: bool) -> Result<Value> {
     let [command, subject, rest @ ..] = args else { bail!("{HELP}") };
     let command = command.as_str();
     let mut params = json!({});
@@ -649,7 +622,7 @@ fn navigation(client: &Connection, root: &Path, args: &[String], extended: bool)
     request(client, method, params)
 }
 
-fn collect_pages(client: &Connection, mut params: Value, mut result: Value) -> Result<Value> {
+fn collect_pages(client: &Client, mut params: Value, mut result: Value) -> Result<Value> {
     while let Some(token) = result["nextCursor"].as_str() {
         params["cursor"] = json!(token);
         let mut page = request(client, "jabar/query", params.clone())?;

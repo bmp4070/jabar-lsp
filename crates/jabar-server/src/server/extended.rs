@@ -128,9 +128,9 @@ fn expired() -> Value {
 
 impl Server {
     pub(super) fn coverage_report(&self, params: Value) -> Result<Value, RequestError> {
-        let mut report = json!({"source":self.source.as_ref().map(SourceIndex::progress),"build":self.coverage,
-            "scip":{"state":"unknown","shards":self.index_shards.as_ref().map(Vec::len),"shardsVerified":self.shards_verified,"targets":self.config.index.targets},
-            "staleDocuments":self.external_stale.len()+self.stale_documents.len()});
+        let mut report = json!({"source":self.source.as_ref().map(SourceIndex::progress),"build":self.coverage.as_deref(),
+            "scip":{"state":"unknown","shards":self.index_shards.as_deref().map(Vec::len),"shardsVerified":self.shards_verified,"targets":self.config.index.targets},
+            "staleDocuments":self.external_stale.lock().unwrap().len()+self.stale_documents.len()});
         #[cfg(feature = "native-semantic")]
         if let Some(snapshot) =
             self.source.as_ref().and_then(|s| s.semantic.lock().unwrap().clone())
@@ -265,7 +265,7 @@ impl Server {
         page: &Page,
         answer: &mut QueryResult,
     ) -> Result<(), RequestError> {
-        if !self.has_index() {
+        if !(self.has_index() || op == Operation::Outline && self.direct_outline()) {
             answer.status = if self.startup_running {
                 QueryStatus::IndexLoading
             } else {
@@ -308,6 +308,7 @@ impl Server {
         page: &Page,
         answer: &mut QueryResult,
     ) -> Result<(), RequestError> {
+        let progress = self.source.as_ref().map(SourceIndex::progress);
         let (rows, total, source_count) = if op == Operation::Symbol {
             let results = self.workspace_symbol(params, page.range().end)?;
             let count = results.source_count.saturating_sub(page.offset).min(page.limit);
@@ -323,11 +324,40 @@ impl Server {
         };
         page.set(answer, &self.reference_cursor_keys, rows, total, false);
         self.declaration_evidence(answer, source_count);
+        if self.startup_running && self.index.is_none() && self.sqlite.is_none() {
+            answer
+                .warnings
+                .push("Compiler index is loading. Showing source declarations only".into());
+        }
+        if op == Operation::Symbol
+            && let Some(progress) = progress
+        {
+            if progress.error.is_some() || progress.scanning {
+                answer.freshness = Freshness::Checking;
+                answer.coverage.state = CoverageState::Partial;
+                if progress.error.is_some() {
+                    answer
+                        .warnings
+                        .push("Source discovery failed. Results may be incomplete".into());
+                } else if progress.initial_scan_complete {
+                    answer.warnings.push("Source reconciliation is in progress".into());
+                } else {
+                    answer.warnings.push("Source discovery is in progress".into());
+                }
+            }
+            if !progress.initial_scan_complete && answer.results.is_empty() {
+                answer.status = if progress.scanning {
+                    QueryStatus::IndexLoading
+                } else {
+                    QueryStatus::IndexUnavailable
+                };
+            }
+        }
         Ok(())
     }
 
     fn outline_available(&self, uri: &lsp_types::Url) -> bool {
-        let Some((root, path)) = self.resolve_query(uri) else { return false };
+        let Some((root, path)) = self.resolve_outline(uri) else { return false };
         self.documents.is_open(&VfsPath::Real(root.join(&path)))
             || self.observations.contains(&path)
             || paths::workspace::checked_path(Path::new(root.as_str()), Path::new(&path))
@@ -361,13 +391,6 @@ impl Server {
             answer.coverage.scope = "source_declarations";
             if !compiler && !answer.results.is_empty() {
                 answer.freshness = Freshness::Current;
-            }
-        }
-        if self.source.as_ref().is_some_and(|s| s.progress().scanning) {
-            answer.freshness = Freshness::Checking;
-            answer.warnings.push("Source discovery is in progress".into());
-            if answer.results.is_empty() {
-                answer.status = QueryStatus::IndexLoading;
             }
         }
     }

@@ -14,6 +14,7 @@ use symbol_index::Definition;
 
 use paths::workspace::MAX_SOURCE_BYTES;
 const BATCH: usize = 32;
+const DATABASE: &str = "declarations-v3.sqlite";
 
 #[derive(Clone, Debug, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -24,11 +25,14 @@ pub struct Progress {
     pub skipped: usize,
     pub revision: i64,
     pub scanning: bool,
+    /// A full discovery pass has committed for this source selection.
+    pub initial_scan_complete: bool,
     pub error: Option<String>,
 }
 
+#[derive(Clone)]
 pub struct SourceIndex {
-    db: Connection,
+    root: PathBuf,
     progress: Arc<Mutex<Progress>>,
     wake: crossbeam_channel::Sender<Option<PathBuf>>,
     #[cfg(feature = "native-semantic")]
@@ -77,10 +81,7 @@ fn walk(
 
 fn cache(root: &Path) -> Result<Connection> {
     let dir = paths::workspace::directory(root, ".jabar/index/native")?;
-    let db = Connection::open(paths::workspace::checked_path(
-        &dir,
-        Path::new("declarations-v3.sqlite"),
-    )?)?;
+    let db = Connection::open(paths::workspace::checked_path(&dir, Path::new(DATABASE))?)?;
     db.busy_timeout(Duration::from_secs(2))?;
     db.execute_batch("PRAGMA journal_mode=WAL;
         PRAGMA foreign_keys=ON;
@@ -95,12 +96,14 @@ fn cache(root: &Path) -> Result<Connection> {
             INSERT INTO fragments(fragments,rowid,name) VALUES('delete',old.rowid,old.name);
         END;
         CREATE INDEX IF NOT EXISTS declarations_file ON declarations(path);
+        CREATE TABLE IF NOT EXISTS discovery(id INTEGER PRIMARY KEY, selection BLOB);
         CREATE TABLE IF NOT EXISTS state(revision INTEGER);
         INSERT INTO state SELECT 0 WHERE NOT EXISTS(SELECT 1 FROM state);")?;
     Ok(db)
 }
 
 struct Writer {
+    selection: Vec<u8>,
     root: PathBuf,
     db: Connection,
     parser: overlay::Overlay,
@@ -176,7 +179,9 @@ impl Writer {
         }
         self.progress.revision = tx.query_row("SELECT revision FROM state", [], |r| r.get(0))?;
         tx.execute("DELETE FROM seen", [])?;
+        tx.execute("INSERT OR REPLACE INTO discovery VALUES (1, ?)", [&self.selection])?;
         tx.commit()?;
+        self.progress.initial_scan_complete = true;
         #[cfg(feature = "native-semantic")]
         if let Some(engine) = &mut self.engine {
             engine.update(&self.root, &self.db, self.progress.revision)?
@@ -201,8 +206,12 @@ impl Writer {
                 Ok(path) => path,
                 Err(crossbeam_channel::RecvTimeoutError::Timeout) => None,
             };
-            self.progress =
-                Progress { scanning: true, revision: self.progress.revision, ..Default::default() };
+            self.progress = Progress {
+                scanning: true,
+                revision: self.progress.revision,
+                initial_scan_complete: self.progress.initial_scan_complete,
+                ..Default::default()
+            };
             self.report();
             let verify = full_scan.elapsed() >= Duration::from_secs(30);
             if verify {
@@ -228,16 +237,25 @@ impl SourceIndex {
         }
         let db = cache(root)?;
         db.execute_batch("CREATE TEMP TABLE seen(path TEXT PRIMARY KEY) WITHOUT ROWID;")?;
-        let reader = cache(root)?;
         let (wake, rx) = crossbeam_channel::bounded(1);
         let progress = Arc::new(Mutex::new(Progress::default()));
         #[cfg(feature = "native-semantic")]
         let semantic = crate::semantic::Snapshot::default();
+        let selection = serde_json::to_vec(&(&config.include, &config.exclude))?;
+        // An interrupted scan under other include/exclude rules invalidates the
+        // previous completion marker, even if the next launch switches back.
+        db.execute("DELETE FROM discovery WHERE selection != ?", [&selection])?;
+        let initial_scan_complete = db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM discovery WHERE id=1 AND selection=?)",
+            [&selection],
+            |row| row.get(0),
+        )?;
         let mut writer = Writer {
+            selection,
             root: root.to_owned(),
             db,
             parser: overlay::Overlay::new(),
-            progress: Progress { scanning: true, ..Default::default() },
+            progress: Progress { scanning: true, initial_scan_complete, ..Default::default() },
             shared: progress.clone(),
             #[cfg(feature = "native-semantic")]
             engine: if config.semantic_engine.as_deref() == Some("ristretto") {
@@ -256,7 +274,7 @@ impl SourceIndex {
         let config = config.clone();
         std::thread::spawn(move || writer.run(config, files, rx));
         Ok(Some(Self {
-            db: reader,
+            root: root.to_owned(),
             progress,
             wake,
             #[cfg(feature = "native-semantic")]
@@ -280,12 +298,10 @@ impl SourceIndex {
         let file = paths::workspace::checked_path(root, relative)?;
         self.wake.try_send(Some(file)).context("source worker is busy")
     }
-    pub fn matches_disk(&self, root: &Path, path: &str) -> bool {
-        let Ok(expected) =
-            self.db.query_row("SELECT hash FROM files WHERE path=?", [path], |row| {
-                row.get::<_, Vec<u8>>(0)
-            })
-        else {
+    pub fn matches_disk(&self, db: &Connection, root: &Path, path: &str) -> bool {
+        let Ok(expected) = db.query_row("SELECT hash FROM files WHERE path=?", [path], |row| {
+            row.get::<_, Vec<u8>>(0)
+        }) else {
             return false;
         };
         let matches = crate::freshness::digest(root, path).as_ref() == Some(&expected);
@@ -298,33 +314,73 @@ impl SourceIndex {
         &self,
         needle: &str,
         limit: usize,
-        mut include: impl FnMut(&str) -> bool,
+        mut include: impl FnMut(&Connection, &str) -> bool,
     ) -> Result<(Vec<Definition>, usize)> {
         if needle.is_empty() {
             return Ok((vec![], 0));
         }
         let query = needle.to_lowercase();
+        // Stream lightweight keys, keeping only the best requested prefix.
+        // Sorting the full payload column spills large matches to temporary
+        // storage and stalls unrelated readers competing for disk bandwidth.
         let sql = if query.chars().count() >= 3 {
-            "SELECT path,payload FROM declarations WHERE rowid IN (SELECT rowid FROM fragments WHERE fragments MATCH ?2) AND instr(name,?1)>0"
+            "SELECT d.rowid,d.name,d.path,d.line,d.col FROM fragments
+             JOIN declarations d ON d.rowid=fragments.rowid
+             WHERE fragments MATCH ?2 AND instr(d.name,?1)>0"
         } else {
-            "SELECT path,payload FROM declarations WHERE instr(name,?1)>0 AND ?2 IS NOT NULL"
+            "SELECT rowid,name,path,line,col FROM declarations WHERE instr(name,?1)>0 AND ?2 IS NOT NULL"
         };
-        let sql = format!(
-            "{sql} ORDER BY CASE WHEN name=?1 THEN 0 WHEN instr(name,?1)=1 THEN 1 ELSE 2 END,name,path,line,col"
-        );
-        let mut stmt = self.db.prepare_cached(&sql)?;
+        // Each search owns a read transaction. Nested file checks use the
+        // same WAL snapshot and cannot block other clients on a shared reader.
+        let path = paths::workspace::checked_path(
+            &self.root,
+            &Path::new(".jabar/index/native").join(DATABASE),
+        )?;
+        let mut reader = Connection::open_with_flags(
+            path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW,
+        )?;
+        let db = reader.transaction()?;
+        let mut stmt = db.prepare(sql)?;
         let phrase = format!("\"{}\"", query.replace('"', "\"\""));
         let mut rows = stmt.query(params![query, phrase])?;
-        let mut defs = Vec::new();
+        type Key = (u8, String, String, i64, i64, i64);
+        let mut best = std::collections::BinaryHeap::<Key>::new();
         let mut total = 0;
         while let Some(row) = rows.next()? {
-            if !include(row.get_ref(0)?.as_str()?) {
+            let path = row.get_ref(2)?.as_str()?;
+            if !include(&db, path) {
                 continue;
             }
             total += 1;
-            if defs.len() < limit {
-                defs.push(serde_json::from_slice(row.get_ref(1)?.as_blob()?)?)
+            if limit == 0 {
+                continue;
             }
+            let name = row.get_ref(1)?.as_str()?;
+            let rank = if name == query {
+                0
+            } else if name.starts_with(&query) {
+                1
+            } else {
+                2
+            };
+            let (line, col, id) = (row.get(3)?, row.get(4)?, row.get(0)?);
+            if best.len() == limit {
+                let worst = best.peek().unwrap();
+                if (rank, name, path, line, col, id)
+                    >= (worst.0, worst.1.as_str(), worst.2.as_str(), worst.3, worst.4, worst.5)
+                {
+                    continue;
+                }
+                best.pop();
+            }
+            best.push((rank, name.to_owned(), path.to_owned(), line, col, id));
+        }
+        let mut payload = db.prepare("SELECT payload FROM declarations WHERE rowid=?")?;
+        let mut defs = Vec::with_capacity(best.len());
+        for (_, _, _, _, _, id) in best.into_sorted_vec() {
+            let bytes: Vec<u8> = payload.query_row([id], |row| row.get(0))?;
+            defs.push(serde_json::from_slice(&bytes)?);
         }
         Ok((defs, total))
     }
