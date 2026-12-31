@@ -583,6 +583,20 @@ pub fn hover(
     client_encoding: ClientEncoding,
     read_file: &impl Fn(&str) -> Option<String>,
 ) -> Option<lsp_types::Hover> {
+    hover_with_source(index, relative_path, position, client_encoding, read_file)
+        .map(|(hover, _)| hover)
+}
+
+/// [`hover`], also naming the file the shown signature and documentation were
+/// taken from. That file can differ from the cursor's, and callers must judge
+/// its freshness too: the tooltip is its content, not the cursor file's.
+pub fn hover_with_source(
+    index: &SymbolIndex,
+    relative_path: &str,
+    position: LinePosition,
+    client_encoding: ClientEncoding,
+    read_file: &impl Fn(&str) -> Option<String>,
+) -> Option<(lsp_types::Hover, String)> {
     let cache = SourceCache::new(read_file);
     let symbol = symbol_under_cursor(index, relative_path, position, client_encoding, &cache)?;
     let def = index.definition(&symbol)?;
@@ -619,13 +633,17 @@ pub fn hover(
         return None;
     }
 
-    Some(lsp_types::Hover {
-        contents: lsp_types::HoverContents::Markup(lsp_types::MarkupContent {
-            kind: lsp_types::MarkupKind::Markdown,
-            value: markdown,
-        }),
-        range: None,
-    })
+    let source = def.path.clone();
+    Some((
+        lsp_types::Hover {
+            contents: lsp_types::HoverContents::Markup(lsp_types::MarkupContent {
+                kind: lsp_types::MarkupKind::Markdown,
+                value: markdown,
+            }),
+            range: None,
+        },
+        source,
+    ))
 }
 
 /// Implementations of the interface or method under a cursor.

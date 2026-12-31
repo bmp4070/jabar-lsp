@@ -2626,8 +2626,13 @@ impl Server {
         )?;
         let index = &view;
 
-        match handlers::hover(index, &relative, position, self.encoding, &read) {
-            Some(hover) => {
+        match handlers::hover_with_source(index, &relative, position, self.encoding, &read) {
+            Some((hover, defined_in)) => {
+                // The tooltip is the definition's signature and documentation,
+                // which live in that file, not necessarily the cursor's.
+                if defined_in != relative {
+                    self.require_current_document(&mut guard, &defined_in, root)?;
+                }
                 guard.finish(telemetry::Outcome::answered(1));
                 Ok(serde_json::to_value(hover)?)
             }
