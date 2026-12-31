@@ -822,7 +822,7 @@ impl Server {
                 if retry {
                     return Ok(StartupOutcome::NoIndex);
                 }
-                SourceIndex::start(Path::new(root.as_str()), &config.index.native)
+                SourceIndex::start(Path::new(root.as_str()), &config.index.native, true)
                     .map(|index| {
                         index.map_or(StartupOutcome::NoIndex, |i| {
                             StartupOutcome::Native(Box::new(i))
@@ -911,8 +911,9 @@ impl Server {
             let (send, receive) = crossbeam_channel::bounded(1);
             self.native_rx = receive;
             let options = config.index.native.clone();
+            let allow_empty = config.index.mode == Mode::Hybrid;
             Some(std::thread::spawn(move || {
-                match SourceIndex::start(Path::new(root.as_str()), &options) {
+                match SourceIndex::start(Path::new(root.as_str()), &options, allow_empty) {
                     Ok(Some(index)) => {
                         let _ = send.send(index);
                     }
@@ -1813,7 +1814,9 @@ impl Server {
             return Ok(json!({"scheduled":true,"file":file}));
         }
         if let Some(source) = &self.state.source {
-            source.reconcile();
+            source
+                .reconcile()
+                .map_err(|err| RequestError::new(ErrorCode::RequestFailed, err.to_string()))?;
         }
         if self.index_dir.is_some() {
             self.schedule_index_refresh(true, true);
@@ -2401,12 +2404,16 @@ impl QueryContext<'_> {
         let snapshot =
             source.semantic.lock().unwrap().clone().ok_or_else(|| self.state.index_not_ready())?;
         let read = file_reader(&self.session.documents, root);
-        if snapshot
-            .files()
-            .iter()
-            .any(|file| read(&file.path().to_string_lossy()).as_deref() != Some(file.text.as_str()))
-        {
-            source.reconcile();
+        for file in snapshot.files() {
+            let path = file.path().to_string_lossy();
+            if read(&path).as_deref() == Some(file.text.as_str()) {
+                continue;
+            }
+            if paths::workspace::source(Path::new(root.as_str()), &path).as_deref()
+                != Some(file.text.as_str())
+            {
+                let _ = source.prioritize(&path);
+            }
             return Err(RequestError::new(
                 ErrorCode::ContentModified,
                 "Source changed, native analysis is pending".into(),
@@ -2572,7 +2579,8 @@ impl QueryContext<'_> {
         let suppressed = results.as_ref().map_or(0, |r| r.suppressed);
         let mut changed_paths: Vec<_> = stale.iter().collect();
         changed_paths.sort_unstable();
-        let changed = self.state.reference_cursor_keys.hash_one(changed_paths);
+        let native_revision = self.state.source.as_ref().map(|source| source.progress().revision);
+        let changed = self.state.reference_cursor_keys.hash_one((changed_paths, native_revision));
         let mut external = self.state.external_stale.lock().unwrap();
         external.retain(|path| !checked.contains(path));
         external.extend(
@@ -3162,10 +3170,11 @@ impl Server {
     }
 
     fn did_save(&mut self, params: lsp_types::DidSaveTextDocumentParams) {
-        // A save makes disk and the buffer agree. The built index still
-        // describes the previous build and remains stale until a validated
-        // shard generation is installed.
-        tracing::debug!(uri = %params.text_document.uri, "saved; awaiting index rebuild");
+        let relative =
+            self.query().resolve_query(&params.text_document.uri).map(|(_, relative)| relative);
+        if let (Some(source), Some(relative)) = (&self.state.source, relative) {
+            let _ = source.prioritize(&relative);
+        }
     }
 
     fn did_close(&mut self, params: lsp_types::DidCloseTextDocumentParams) {
@@ -3259,7 +3268,8 @@ impl Server {
             index_loading: self.state.index_loading(),
             startup_state,
             startup_error,
-            watching: self.watcher.is_some(),
+            watching: self.watcher.is_some()
+                || self.state.source.as_ref().is_some_and(|source| source.progress().watching),
             index_cache_loaded: self.cache_hit,
             shards_verified: self.state.shards_verified,
             shard_refresh_mode: if self.refresh_intent == RefreshIntent::AwaitingBuild {

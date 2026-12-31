@@ -1,19 +1,31 @@
 //! One writer per server. Readers see only committed batches, including deletions.
 use crate::config::NativeConfig;
 use anyhow::{Context, Result};
+use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, TryRecvError};
 use ignore::{WalkBuilder, overrides::OverrideBuilder};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::{
+    collections::BTreeMap,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
-    time::Duration,
+    sync::{
+        Arc, Mutex, Weak,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::{Duration, Instant},
 };
 use symbol_index::Definition;
+use watcher::{PathChange, SourceChange, SourceWatcher};
 
 use paths::workspace::MAX_SOURCE_BYTES;
 const BATCH: usize = 32;
+const EVENT_CAPACITY: usize = 4096;
+const CLIENT_RESERVE: usize = 128;
+const IDLE_AUDIT: Duration = Duration::from_secs(12 * 60 * 60);
+const WATCH_RETRY: Duration = Duration::from_secs(10 * 60);
+const RECOVERY_DELAY: Duration = Duration::from_secs(30);
+const COALESCE: Duration = Duration::from_millis(25);
 const DATABASE: &str = "declarations-v3.sqlite";
 
 #[derive(Clone, Debug, Default, Serialize)]
@@ -25,6 +37,7 @@ pub struct Progress {
     pub skipped: usize,
     pub revision: i64,
     pub scanning: bool,
+    pub watching: bool,
     /// A full discovery pass has committed for this source selection.
     pub initial_scan_complete: bool,
     pub error: Option<String>,
@@ -34,15 +47,19 @@ pub struct Progress {
 pub struct SourceIndex {
     root: PathBuf,
     progress: Arc<Mutex<Progress>>,
-    wake: crossbeam_channel::Sender<Option<PathBuf>>,
+    wake: Arc<Sender<SourceChange>>,
     #[cfg(feature = "native-semantic")]
     pub semantic: crate::semantic::Snapshot,
 }
 
-fn walk(
-    root: &Path,
-    config: &NativeConfig,
-) -> Result<impl Iterator<Item = Result<PathBuf, ignore::Error>> + use<>> {
+fn excluded_dir(name: &std::ffi::OsStr, explicit: bool) -> bool {
+    let name = name.to_string_lossy();
+    matches!(name.as_ref(), ".git" | ".jabar" | "node_modules")
+        || (!explicit
+            && (matches!(name.as_ref(), "build" | "target") || name.starts_with("bazel-")))
+}
+
+fn selection(root: &Path, config: &NativeConfig) -> Result<WalkBuilder> {
     let mut rules = OverrideBuilder::new(root);
     for pattern in &config.include {
         rules.add(pattern)?;
@@ -51,32 +68,159 @@ fn walk(
         rules.add(&format!("!{pattern}"))?;
     }
     let mut walk = WalkBuilder::new(root);
-    let explicit = !config.include.is_empty();
-    walk.hidden(false)
-        .require_git(false)
-        .follow_links(false)
-        .overrides(rules.build()?)
+    walk.hidden(false).require_git(false).follow_links(false).overrides(rules.build()?);
+    Ok(walk)
+}
+
+fn walk(
+    selection: &WalkBuilder,
+    explicit: bool,
+    scope: Option<PathBuf>,
+) -> impl Iterator<Item = Result<PathBuf, ignore::Error>> + use<> {
+    selection
+        .clone()
         .filter_entry(move |entry| {
-            if !entry.file_type().is_some_and(|t| t.is_dir()) {
-                return true;
+            let is_dir = entry.file_type().is_some_and(|t| t.is_dir());
+            (!is_dir || entry.depth() == 0 || !excluded_dir(entry.file_name(), explicit))
+                && scope.as_ref().is_none_or(|scope| {
+                    entry.path().starts_with(scope) || is_dir && scope.starts_with(entry.path())
+                })
+        })
+        .build()
+        .filter_map(|entry| match entry {
+            Ok(e)
+                if e.file_type().is_some_and(|t| t.is_file())
+                    && e.path().extension().is_some_and(|ext| ext == "java") =>
+            {
+                Some(Ok(e.into_path()))
             }
-            let name = entry.file_name().to_string_lossy();
-            entry.depth() == 0
-                || (!matches!(name.as_ref(), ".git" | ".jabar" | "node_modules")
-                    && (explicit
-                        || (!matches!(name.as_ref(), "build" | "target")
-                            && !name.starts_with("bazel-"))))
-        });
-    Ok(walk.build().filter_map(|entry| match entry {
-        Ok(e)
-            if e.file_type().is_some_and(|t| t.is_file())
-                && e.path().extension().is_some_and(|ext| ext == "java") =>
-        {
-            Some(Ok(e.into_path()))
+            Err(e) => Some(Err(e)),
+            _ => None,
+        })
+}
+
+#[derive(Default)]
+struct Changes {
+    paths: BTreeMap<PathBuf, PathChange>,
+    audit: bool,
+}
+
+impl Changes {
+    fn add(&mut self, change: SourceChange) {
+        let (path, kind) = match change {
+            SourceChange::Path(path, kind) => (path, kind),
+            SourceChange::Audit => {
+                self.audit = true;
+                return;
+            }
+            SourceChange::WatchLost => return,
+        };
+        let entry = self.paths.entry(path).or_insert(kind);
+        *entry = (*entry).max(kind);
+    }
+}
+
+struct Input {
+    requests: Receiver<SourceChange>,
+    notify: Weak<Sender<SourceChange>>,
+    lost: Arc<AtomicBool>,
+    explicit: bool,
+}
+
+impl Input {
+    fn attach(&self, root: &Path) -> Option<SourceWatcher> {
+        let notify = self.notify.clone();
+        let lost = self.lost.clone();
+        let explicit = self.explicit;
+        SourceWatcher::start(
+            root,
+            move |path| !path.components().any(|part| excluded_dir(part.as_os_str(), explicit)),
+            move |change| {
+                if let Some(sender) = notify.upgrade() {
+                    if matches!(change, SourceChange::WatchLost) {
+                        lost.store(true, Ordering::Release);
+                    }
+                    if sender.len() >= EVENT_CAPACITY - CLIENT_RESERVE
+                        || sender.try_send(change).is_err()
+                    {
+                        lost.store(true, Ordering::Release);
+                    }
+                }
+            },
+        )
+        .map_err(|error| tracing::warn!(%error, "native watch unavailable; using periodic source audits"))
+        .ok()
+    }
+
+    fn ready(&self, first: Option<SourceChange>) -> Option<Changes> {
+        let mut changes = Changes::default();
+        if let Some(first) = first {
+            changes.add(first);
         }
-        Err(e) => Some(Err(e)),
-        _ => None,
-    }))
+        // Drain each currently queued item at most once, even during a burst.
+        for _ in 0..self.requests.len().max(1) {
+            match self.requests.try_recv() {
+                Ok(change) => changes.add(change),
+                Err(TryRecvError::Disconnected) => return None,
+                Err(TryRecvError::Empty) => break,
+            }
+        }
+        Some(changes)
+    }
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum AuditReason {
+    #[default]
+    Routine,
+    Requested,
+    Recovery,
+}
+
+struct Audit {
+    due: Instant,
+    recover_after: Instant,
+    reason: AuditReason,
+}
+
+impl Audit {
+    fn new() -> Self {
+        let now = Instant::now();
+        Self { due: now, recover_after: now, reason: AuditReason::Routine }
+    }
+
+    fn take(&mut self) -> Option<AuditReason> {
+        (Instant::now() >= self.due).then(|| std::mem::take(&mut self.reason))
+    }
+
+    fn completed(&mut self, reason: AuditReason, watching: bool) {
+        let now = Instant::now();
+        if reason == AuditReason::Recovery {
+            self.recover_after = now + RECOVERY_DELAY;
+        }
+        if self.reason == AuditReason::Routine {
+            self.due = now + if watching { IDLE_AUDIT } else { WATCH_RETRY };
+        }
+    }
+
+    fn recover(&mut self) {
+        self.due = self.due.min(self.recover_after.max(Instant::now()));
+        self.reason = AuditReason::Recovery;
+    }
+
+    fn request(&mut self) {
+        self.due = Instant::now();
+        if self.reason == AuditReason::Routine {
+            self.reason = AuditReason::Requested;
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Update {
+    Full,
+    Tree,
+    Files,
 }
 
 fn cache(root: &Path) -> Result<Connection> {
@@ -114,28 +258,63 @@ struct Writer {
 }
 
 impl Writer {
-    fn publish(&mut self, batch: &[PathBuf], verify: bool) -> Result<()> {
-        // Even an all-error first batch must publish scanning, skipped
-        // and the current database revision before readers see the index.
+    fn publish(&mut self, batch: &[PathBuf], removed: &[PathBuf], update: Update) -> Result<()> {
         let tx = self.db.transaction()?;
-        for path in batch {
+        let mut indexed = 0;
+        let mut skipped = 0;
+        let mut reused = 0;
+        let mut net = 0;
+        for path in removed {
             if let Some(relative) = path.strip_prefix(&self.root)?.to_str() {
-                update_file(
-                    &tx,
-                    &mut self.parser,
-                    &self.root,
-                    relative,
-                    verify,
-                    &mut self.progress,
-                )?;
-            } else {
-                self.progress.skipped += 1
+                net -= remove_file(&tx, relative)? as isize;
             }
         }
-        self.progress.revision = tx.query_row("SELECT revision FROM state", [], |r| r.get(0))?;
+        for path in batch {
+            let Some(relative) = path.strip_prefix(&self.root)?.to_str() else {
+                skipped += 1;
+                continue;
+            };
+            if self.progress.scanning {
+                tx.execute("INSERT OR IGNORE INTO seen VALUES(?)", [relative])?;
+            }
+            if update == Update::Tree {
+                tx.execute("INSERT OR IGNORE INTO subtree VALUES(?)", [relative])?;
+            }
+            match update_file(&tx, &mut self.parser, &self.root, relative)? {
+                FileUpdate::Added => {
+                    indexed += 1;
+                    net += 1;
+                }
+                FileUpdate::Changed => indexed += 1,
+                FileUpdate::Reused => {
+                    indexed += 1;
+                    reused += 1;
+                }
+                FileUpdate::Unavailable { removed } => {
+                    skipped += 1;
+                    net -= removed as isize;
+                }
+            }
+        }
+        let revision = tx.query_row("SELECT revision FROM state", [], |r| r.get(0))?;
         tx.commit()?;
+        self.progress.revision = revision;
+        if update == Update::Full {
+            self.progress.indexed += indexed;
+            self.progress.skipped += skipped;
+            self.progress.reused += reused;
+        } else {
+            self.update_counts(net);
+        }
         self.report();
         Ok(())
+    }
+
+    fn update_counts(&mut self, net: isize) {
+        if !self.progress.scanning {
+            self.progress.discovered = self.progress.discovered.saturating_add_signed(net);
+            self.progress.indexed = self.progress.indexed.saturating_add_signed(net);
+        }
     }
 
     fn report(&self) {
@@ -145,30 +324,33 @@ impl Writer {
     fn scan(
         &mut self,
         files: impl Iterator<Item = Result<PathBuf, ignore::Error>>,
-        verify: bool,
-        wake: &crossbeam_channel::Receiver<Option<PathBuf>>,
-    ) -> Result<()> {
+        update: Update,
+        mut between_batches: impl FnMut(&mut Self) -> Result<bool>,
+    ) -> Result<bool> {
         let mut batch = Vec::with_capacity(BATCH);
         for entry in files {
-            match wake.try_recv() {
-                Ok(Some(path)) => self.publish(&[path], true)?,
-                Err(crossbeam_channel::TryRecvError::Disconnected) => return Ok(()),
-                _ => {}
-            }
             match entry {
-                Ok(path) => {
-                    self.progress.discovered += 1;
-                    batch.push(path)
-                }
-                Err(_) => self.progress.skipped += 1,
+                Ok(path) => batch.push(path),
+                Err(_) if update == Update::Full => self.progress.skipped += 1,
+                Err(_) => {}
             }
             if batch.len() == BATCH {
-                self.publish(&batch, verify)?;
+                self.scan_batch(&batch, update)?;
                 batch.clear();
+                if !between_batches(self)? {
+                    return Ok(false);
+                }
             }
         }
-        self.publish(&batch, verify)?;
-        self.finish()
+        self.scan_batch(&batch, update)?;
+        Ok(true)
+    }
+
+    fn scan_batch(&mut self, batch: &[PathBuf], update: Update) -> Result<()> {
+        if update == Update::Full {
+            self.progress.discovered += batch.len();
+        }
+        self.publish(batch, &[], update)
     }
 
     fn finish(&mut self) -> Result<()> {
@@ -177,71 +359,235 @@ impl Writer {
             tx.execute("UPDATE state SET revision=revision+1", [])?;
         }
         self.progress.revision = tx.query_row("SELECT revision FROM state", [], |r| r.get(0))?;
-        tx.execute("DELETE FROM seen", [])?;
         tx.execute("INSERT OR REPLACE INTO discovery VALUES (1, ?)", [&self.selection])?;
+        let indexed =
+            tx.query_row("SELECT count(*) FROM files", [], |r| r.get::<_, i64>(0))? as usize;
         tx.commit()?;
+        self.progress.indexed = indexed;
+        self.progress.discovered = self.progress.discovered.max(indexed);
         self.progress.initial_scan_complete = true;
+        self.semantic_update()
+    }
+
+    fn semantic_update(&mut self) -> Result<()> {
         #[cfg(feature = "native-semantic")]
-        if let Some(engine) = &mut self.engine {
+        if self.progress.initial_scan_complete
+            && let Some(engine) = &mut self.engine
+        {
             engine.update(&self.root, &self.db, self.progress.revision)?
         }
         Ok(())
     }
 
-    fn run(
-        mut self,
-        config: NativeConfig,
-        initial: impl Iterator<Item = Result<PathBuf, ignore::Error>>,
-        wake: crossbeam_channel::Receiver<Option<PathBuf>>,
-    ) {
-        let mut full_scan = std::time::Instant::now();
-        let mut result = self.scan(initial, true, &wake);
-        loop {
-            self.progress.scanning = false;
-            self.progress.error = result.err().map(|err| err.to_string());
+    fn full_scan(
+        &mut self,
+        options: &WalkBuilder,
+        input: &Input,
+        audit: &mut Audit,
+    ) -> Result<bool> {
+        let already_scanning = self.progress.scanning;
+        self.progress.scanning = true;
+        self.progress.discovered = 0;
+        self.progress.indexed = 0;
+        self.progress.reused = 0;
+        self.progress.skipped = 0;
+        if !already_scanning {
             self.report();
-            let priority = match wake.recv_timeout(Duration::from_secs(2)) {
-                Err(crossbeam_channel::RecvTimeoutError::Disconnected) => return,
-                Ok(path) => path,
-                Err(crossbeam_channel::RecvTimeoutError::Timeout) => None,
-            };
-            self.progress = Progress {
-                scanning: true,
-                revision: self.progress.revision,
-                initial_scan_complete: self.progress.initial_scan_complete,
-                ..Default::default()
-            };
-            self.report();
-            let verify = full_scan.elapsed() >= Duration::from_secs(30);
-            if verify {
-                full_scan = std::time::Instant::now();
+        }
+        self.db.execute("DELETE FROM seen", [])?;
+        let complete = self.scan(walk(options, input.explicit, None), Update::Full, |writer| {
+            let Some(changes) = input.ready(None) else { return Ok(false) };
+            writer.refresh(options, input.explicit, changes, audit)?;
+            Ok(true)
+        })?;
+        if complete {
+            self.finish()?;
+        }
+        Ok(complete)
+    }
+
+    fn refresh(
+        &mut self,
+        options: &WalkBuilder,
+        explicit: bool,
+        changes: Changes,
+        audit: &mut Audit,
+    ) -> Result<()> {
+        if changes.audit {
+            audit.request();
+        }
+        if changes.paths.is_empty() {
+            return Ok(());
+        }
+        let mut matcher = options.build_matchers().remove(0);
+        let mut files = Vec::new();
+        let mut removed = Vec::new();
+        let mut trees = BTreeMap::new();
+        // Client hints are verified before any directory work.
+        let mut pending: Vec<_> = changes.paths.into_iter().collect();
+        pending.sort_unstable_by_key(|(_, kind)| *kind != PathChange::Priority);
+        for (path, kind) in pending {
+            let Ok(relative) = path.strip_prefix(&self.root) else { continue };
+            if relative.as_os_str().is_empty() {
+                audit.request();
+                continue;
             }
-            result = (|| {
-                self.db.execute("DELETE FROM seen", [])?;
-                if let Some(path) = priority {
-                    self.publish(&[path], true)?
+            if !paths::workspace::relative(relative)
+                || relative.parent().is_some_and(|dir| {
+                    dir.components().any(|part| excluded_dir(part.as_os_str(), explicit))
+                })
+            {
+                continue;
+            }
+            let file_type = paths::workspace::checked_path(&self.root, relative)
+                .and_then(|p| p.symlink_metadata())
+                .ok()
+                .map(|meta| meta.file_type());
+            if file_type.is_some_and(|t| t.is_dir())
+                || kind == PathChange::Tree && file_type.is_none()
+            {
+                let selected = file_type.is_some_and(|t| t.is_dir())
+                    && !relative.file_name().is_some_and(|name| excluded_dir(name, explicit))
+                    && !matcher.matched(relative, true).is_ignore();
+                trees.insert(path.clone(), selected);
+            }
+            if path.extension().is_some_and(|ext| ext == "java") {
+                if file_type.is_some_and(|t| t.is_file())
+                    && !matcher.matched(relative, false).is_ignore()
+                {
+                    files.push(path);
+                } else {
+                    removed.push(path);
                 }
-                let entries = walk(&self.root, &config)?;
-                self.scan(entries, verify, &wake)
-            })();
+            }
+        }
+        let (first, rest) = files.split_at(files.len().min(BATCH));
+        if !first.is_empty() || !removed.is_empty() {
+            self.publish(first, &removed, Update::Files)?;
+        }
+        for batch in rest.chunks(BATCH) {
+            self.publish(batch, &[], Update::Files)?;
+        }
+        // Larger moves may report descendant directories as well. Walking
+        // the nearest changed ancestor covers them in one traversal.
+        let mut previous: Option<PathBuf> = None;
+        for (path, selected) in trees {
+            if previous.as_ref().is_some_and(|parent| path.starts_with(parent)) {
+                continue;
+            }
+            self.refresh_tree(options, explicit, &path, selected)?;
+            previous = Some(path);
+        }
+        if !self.progress.scanning {
+            self.semantic_update()?;
+        }
+        Ok(())
+    }
+
+    fn refresh_tree(
+        &mut self,
+        options: &WalkBuilder,
+        explicit: bool,
+        path: &Path,
+        selected: bool,
+    ) -> Result<()> {
+        if selected {
+            self.db.execute("DELETE FROM subtree", [])?;
+            self.scan(walk(options, explicit, Some(path.to_owned())), Update::Tree, |_| Ok(true))?;
+        }
+        let Some(relative) = path.strip_prefix(&self.root)?.to_str() else { return Ok(()) };
+        let lower = format!("{relative}{}", std::path::MAIN_SEPARATOR);
+        let upper =
+            format!("{relative}{}", char::from_u32(std::path::MAIN_SEPARATOR as u32 + 1).unwrap());
+        let tx = self.db.transaction()?;
+        // The separator makes this range contain descendants and excludes
+        // sibling names with the same prefix.
+        let removed = tx.execute(
+            "DELETE FROM files WHERE path >= ?1 AND path < ?2
+             AND (NOT ?3 OR path NOT IN (SELECT path FROM subtree))",
+            params![lower, upper, selected],
+        )?;
+        if removed != 0 {
+            tx.execute("UPDATE state SET revision=revision+1", [])?;
+            let revision = tx.query_row("SELECT revision FROM state", [], |r| r.get(0))?;
+            tx.commit()?;
+            self.progress.revision = revision;
+            self.update_counts(-(removed as isize));
+            self.report();
+        }
+        Ok(())
+    }
+
+    fn run(mut self, options: WalkBuilder, input: Input) {
+        let mut watcher = None;
+        let mut audit = Audit::new();
+        loop {
+            let reason = audit.take();
+            let result = if let Some(reason) = reason {
+                if reason == AuditReason::Recovery || watcher.is_none() {
+                    drop(watcher.take());
+                    watcher = input.attach(&self.root);
+                    self.progress.watching = watcher.is_some();
+                }
+                let result = self.full_scan(&options, &input, &mut audit);
+                if matches!(result, Ok(false)) {
+                    return;
+                }
+                self.progress.scanning = false;
+                audit.completed(reason, watcher.is_some());
+                result.map(|_| ())
+            } else {
+                let first = match input.requests.recv_deadline(audit.due) {
+                    Ok(first) => first,
+                    Err(RecvTimeoutError::Timeout) => continue,
+                    Err(RecvTimeoutError::Disconnected) => return,
+                };
+                if matches!(first, SourceChange::Path(_, PathChange::File | PathChange::Tree)) {
+                    std::thread::sleep(COALESCE);
+                }
+                let Some(changes) = input.ready(Some(first)) else { return };
+                self.refresh(&options, input.explicit, changes, &mut audit)
+            };
+            if let Err(ref error) = result {
+                tracing::warn!(%error, "native source index update failed");
+            }
+            if input.lost.swap(false, Ordering::AcqRel) || result.is_err() {
+                audit.recover();
+            }
+            if result.is_err() || reason.is_some() {
+                self.progress.error = result.err().map(|err| err.to_string());
+            }
+            self.report();
         }
     }
 }
 
 impl SourceIndex {
-    pub fn start(root: &Path, config: &NativeConfig) -> Result<Option<Self>> {
+    pub fn start(root: &Path, config: &NativeConfig, allow_empty: bool) -> Result<Option<Self>> {
         // Only the workspace root may be an alias (e.g. /var on macOS).
         // Pin it for the writer and readers, retaining the client's URI in
         // the server and checking every cache-relative component separately.
         let canonical = root.canonicalize()?;
         let root = canonical.as_path();
-        let mut files = walk(root, config)?.peekable();
-        if files.peek().is_none() {
+        let options = selection(root, config)?;
+        let explicit = !config.include.is_empty();
+        let mut files = walk(&options, explicit, None).peekable();
+        if !allow_empty && files.peek().is_none() {
             return Ok(None);
         }
         let db = cache(root)?;
-        db.execute_batch("CREATE TEMP TABLE seen(path TEXT PRIMARY KEY) WITHOUT ROWID;")?;
-        let (wake, rx) = crossbeam_channel::bounded(1);
+        db.execute_batch(
+            "CREATE TEMP TABLE seen(path TEXT PRIMARY KEY) WITHOUT ROWID;
+             CREATE TEMP TABLE subtree(path TEXT PRIMARY KEY) WITHOUT ROWID;",
+        )?;
+        let (send, requests) = crossbeam_channel::bounded(EVENT_CAPACITY);
+        let wake = Arc::new(send);
+        let input = Input {
+            requests,
+            notify: Arc::downgrade(&wake),
+            lost: Arc::new(AtomicBool::new(false)),
+            explicit,
+        };
         let progress = Arc::new(Mutex::new(Progress::default()));
         #[cfg(feature = "native-semantic")]
         let semantic = crate::semantic::Snapshot::default();
@@ -273,10 +619,11 @@ impl SourceIndex {
             .take(BATCH)
             .filter_map(|entry| entry.map_err(|_| writer.progress.skipped += 1).ok())
             .collect();
-        writer.progress.discovered = first.len();
-        writer.publish(&first, true)?;
-        let config = config.clone();
-        std::thread::spawn(move || writer.run(config, files, rx));
+        writer.scan_batch(&first, Update::Full)?;
+        // Registration may traverse the workspace on some platforms. Publish
+        // the first declarations before it starts, then restart discovery
+        // under the watch so edits during registration cannot be missed.
+        std::thread::spawn(move || writer.run(options, input));
         Ok(Some(Self {
             root: root.to_owned(),
             progress,
@@ -289,18 +636,20 @@ impl SourceIndex {
     pub fn progress(&self) -> Progress {
         self.progress.lock().unwrap().clone()
     }
-    pub fn reconcile(&self) {
-        let _ = self.wake.try_send(None);
+    pub fn reconcile(&self) -> Result<()> {
+        self.wake.try_send(SourceChange::Audit).context("source worker is busy")
     }
     pub fn prioritize(&self, path: &str) -> Result<()> {
         let relative = Path::new(path);
         anyhow::ensure!(
-            relative.components().all(|c| matches!(c, std::path::Component::Normal(_)))
+            paths::workspace::relative(relative)
                 && relative.extension().is_some_and(|e| e == "java"),
             "expected a workspace-relative Java path"
         );
         let file = paths::workspace::checked_path(&self.root, relative)?;
-        self.wake.try_send(Some(file)).context("source worker is busy")
+        self.wake
+            .try_send(SourceChange::Path(file, PathChange::Priority))
+            .context("source worker is busy")
     }
     pub fn matches_disk(&self, db: &Connection, root: &Path, path: &str) -> bool {
         let Ok(expected) = db.query_row("SELECT hash FROM files WHERE path=?", [path], |row| {
@@ -310,7 +659,7 @@ impl SourceIndex {
         };
         let matches = crate::freshness::digest(root, path).as_ref() == Some(&expected);
         if !matches {
-            self.reconcile()
+            let _ = self.prioritize(path);
         }
         matches
     }
@@ -390,82 +739,172 @@ impl SourceIndex {
     }
 }
 
+enum FileUpdate {
+    Added,
+    Changed,
+    Reused,
+    Unavailable { removed: bool },
+}
+
 fn update_file(
     tx: &rusqlite::Transaction<'_>,
     parser: &mut overlay::Overlay,
     root: &Path,
     relative: &str,
-    verify: bool,
-    progress: &mut Progress,
-) -> Result<()> {
+) -> Result<FileUpdate> {
     let path = root.join(relative);
-    if tx.execute("INSERT OR IGNORE INTO seen VALUES(?)", [relative])? == 0 {
-        return Ok(());
-    }
     let Ok(meta) = path.symlink_metadata() else {
-        progress.skipped += 1;
-        return Ok(());
+        return Ok(FileUpdate::Unavailable { removed: remove_file(tx, relative)? });
     };
     if !meta.is_file() || meta.len() > MAX_SOURCE_BYTES {
-        progress.skipped += 1;
-        return Ok(());
-    }
-    let modified = meta
-        .modified()
-        .ok()
-        .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
-        .and_then(|age| i64::try_from(age.as_nanos()).ok());
-    if !verify
-        && modified.is_some()
-        && tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM files WHERE path=?1 AND modified=?2 AND size=?3)",
-            params![relative, modified, meta.len() as i64],
-            |r| r.get::<_, bool>(0),
-        )?
-    {
-        progress.indexed += 1;
-        progress.reused += 1;
-        return Ok(());
+        return Ok(FileUpdate::Unavailable { removed: remove_file(tx, relative)? });
     }
     let Some(text) = paths::workspace::source(root, relative) else {
-        progress.skipped += 1;
-        return Ok(());
+        return Ok(FileUpdate::Unavailable { removed: remove_file(tx, relative)? });
     };
 
     let hash = Sha256::digest(text.as_bytes());
     let old: Option<Vec<u8>> =
         tx.query_row("SELECT hash FROM files WHERE path=?", [relative], |r| r.get(0)).optional()?;
     if old.as_deref() == Some(hash.as_slice()) {
-        progress.reused += 1;
-        tx.execute(
-            "UPDATE files SET modified=?1 WHERE path=?2 AND modified IS NOT ?1",
-            params![modified, relative],
-        )?;
-    } else {
-        tx.execute("DELETE FROM files WHERE path=?", [relative])?;
-        tx.execute("UPDATE state SET revision=revision+1", [])?;
-        tx.execute(
-            "INSERT INTO files VALUES (?1,?2,?3,?4,(SELECT revision FROM state))",
-            params![relative, hash.as_slice(), meta.len() as i64, modified],
-        )?;
-        let mut stmt = tx.prepare_cached("INSERT INTO declarations VALUES (?1,?2,?3,?4,?5)")?;
-        for def in parser.parse(relative, &text) {
-            stmt.execute(params![
-                relative,
-                def.name.to_lowercase(),
-                def.range.start_line,
-                def.range.start_col,
-                serde_json::to_vec(&def)?
-            ])?;
-        }
+        return Ok(FileUpdate::Reused);
     }
-    progress.indexed += 1;
-    Ok(())
+    let modified = meta
+        .modified()
+        .ok()
+        .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+        .and_then(|age| i64::try_from(age.as_nanos()).ok());
+    tx.execute("DELETE FROM files WHERE path=?", [relative])?;
+    tx.execute("UPDATE state SET revision=revision+1", [])?;
+    tx.execute(
+        "INSERT INTO files VALUES (?1,?2,?3,?4,(SELECT revision FROM state))",
+        params![relative, hash.as_slice(), meta.len() as i64, modified],
+    )?;
+    let mut stmt = tx.prepare_cached("INSERT INTO declarations VALUES (?1,?2,?3,?4,?5)")?;
+    for def in parser.parse(relative, &text) {
+        stmt.execute(params![
+            relative,
+            def.name.to_lowercase(),
+            def.range.start_line,
+            def.range.start_col,
+            serde_json::to_vec(&def)?
+        ])?;
+    }
+    Ok(if old.is_some() { FileUpdate::Changed } else { FileUpdate::Added })
+}
+
+fn remove_file(tx: &rusqlite::Transaction<'_>, path: &str) -> Result<bool> {
+    let removed = tx.execute("DELETE FROM files WHERE path=?", [path])? != 0;
+    if removed {
+        tx.execute("UPDATE state SET revision=revision+1", [])?;
+    }
+    Ok(removed)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn until(mut condition: impl FnMut() -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !condition() {
+            assert!(Instant::now() < deadline, "native index did not reach the expected state");
+            std::thread::sleep(Duration::from_millis(15));
+        }
+    }
+
+    fn indexed_path(index: &SourceIndex, name: &str) -> Option<PathBuf> {
+        let (defs, _) = index.search(name, 8, |_, _| true).unwrap();
+        defs.into_iter().find(|def| def.name == name).map(|def| PathBuf::from(def.path))
+    }
+
+    fn watched(root: &Path, options: &NativeConfig) -> SourceIndex {
+        let index = SourceIndex::start(root, options, true).unwrap().unwrap();
+        until(|| {
+            let progress = index.progress();
+            progress.watching && progress.initial_scan_complete && !progress.scanning
+        });
+        index
+    }
+
+    #[test]
+    fn watcher_indexes_creation_atomic_save_and_moves_in_an_empty_workspace() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let index = watched(root, &NativeConfig::default());
+        assert_eq!(index.progress().indexed, 0);
+
+        let dir = root.join("original");
+        std::fs::create_dir(&dir).unwrap();
+        let file = dir.join("A.java");
+        std::fs::write(&file, "class FirstVersion {}").unwrap();
+        until(|| {
+            indexed_path(&index, "FirstVersion") == Some(Path::new("original").join("A.java"))
+        });
+        assert_eq!(index.progress().indexed, 1);
+        assert_eq!(index.progress().discovered, 1);
+        let revision = index.progress().revision;
+
+        let temp_file = dir.join("editor.tmp");
+        std::fs::write(&temp_file, "\nclass SavedVersion {}").unwrap();
+        std::fs::rename(&temp_file, &file).unwrap();
+        until(|| indexed_path(&index, "SavedVersion").is_some());
+        assert!(indexed_path(&index, "FirstVersion").is_none());
+        assert!(index.progress().revision > revision);
+
+        let destination = root.join("moved");
+        std::fs::rename(&dir, &destination).unwrap();
+        until(|| indexed_path(&index, "SavedVersion") == Some(Path::new("moved").join("A.java")));
+        std::fs::rename(destination.join("A.java"), root.join("B.java")).unwrap();
+        until(|| indexed_path(&index, "SavedVersion") == Some(PathBuf::from("B.java")));
+        std::fs::remove_file(root.join("B.java")).unwrap();
+        until(|| indexed_path(&index, "SavedVersion").is_none() && index.progress().indexed == 0);
+        assert_eq!(index.progress().discovered, 0);
+        assert!(!index.progress().scanning);
+    }
+
+    #[test]
+    fn watcher_and_file_hints_respect_source_selection() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let dir = root.join("src");
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::write(dir.join("Kept.java"), "class Kept {}").unwrap();
+        std::fs::write(dir.join("Hidden.java"), "class Hidden {}").unwrap();
+        std::fs::write(dir.join("Excluded.java"), "class Excluded {}").unwrap();
+        let config =
+            NativeConfig { exclude: vec!["src/Excluded.java".into()], ..Default::default() };
+        let index = watched(root, &config);
+        assert_eq!(index.progress().indexed, 2);
+
+        std::fs::write(dir.join(".gitignore"), "Hidden.java\n").unwrap();
+        until(|| indexed_path(&index, "Hidden").is_none() && index.progress().indexed == 1);
+        std::fs::write(dir.join("Excluded.java"), "class ExcludedUpdate {}").unwrap();
+        index.prioritize("src/Excluded.java").unwrap();
+        std::fs::write(dir.join("Hidden.java"), "class HiddenUpdate {}").unwrap();
+        index.prioritize("src/Hidden.java").unwrap();
+        std::fs::write(dir.join("Kept.java"), "class KeptUpdate {}").unwrap();
+        index.prioritize("src/Kept.java").unwrap();
+        until(|| indexed_path(&index, "KeptUpdate").is_some());
+        assert!(indexed_path(&index, "ExcludedUpdate").is_none());
+        assert!(indexed_path(&index, "HiddenUpdate").is_none());
+        assert_eq!(index.progress().indexed, 1);
+
+        std::fs::remove_file(dir.join(".gitignore")).unwrap();
+        until(|| indexed_path(&index, "HiddenUpdate").is_some() && index.progress().indexed == 2);
+        assert!(indexed_path(&index, "ExcludedUpdate").is_none());
+    }
+
+    #[test]
+    fn the_first_recovery_is_due_immediately_and_followups_are_delayed() {
+        let mut audit = Audit::new();
+        audit.completed(AuditReason::Routine, true);
+        audit.recover();
+        assert!(matches!(audit.take(), Some(AuditReason::Recovery)));
+        audit.completed(AuditReason::Recovery, true);
+        audit.recover();
+        assert!(audit.take().is_none());
+    }
 
     #[test]
     fn error_only_first_batch_still_publishes_progress() {
@@ -482,7 +921,7 @@ mod tests {
             #[cfg(feature = "native-semantic")]
             engine: None,
         };
-        writer.publish(&[], true).unwrap();
+        writer.publish(&[], &[], Update::Full).unwrap();
         let reported = writer.shared.lock().unwrap();
         assert!(reported.scanning);
         assert!(!reported.initial_scan_complete);

@@ -148,9 +148,15 @@ common build outputs by default. Set `index.native.include` and
 `index.native.exclude` to workspace-relative glob lists. Explicit includes
 can opt into generated directories. The worker publishes batches of 32
 files into SQLite under `.jabar/index/native`. It reuses declarations by
-SHA-256 content hash, checks metadata every two seconds and repeats content
-verification every 30 seconds. It skips files above 8 MiB. Progress includes
-the number of skipped files. Tree-sitter recovers declarations from incomplete
+SHA-256 content hash and skips files above 8 MiB. After startup, a filesystem
+watch updates changed Java files and affected directories. Editor saves and
+`jabar reindex --file` ask the worker to read the saved file promptly. Unsaved
+buffers stay in the client session.
+
+The worker audits the workspace after missed watch events and every 12 hours
+while the watcher is available. If watch registration fails, it retries and
+audits every 10 minutes. `native.watching` reports whether registration
+succeeded. Progress includes the number of skipped files in a discovery pass. Tree-sitter recovers declarations from incomplete
 files and reuses a bounded active syntax tree across edits.
 
 The SQLite compiler cache now stores a path ID with each name. Jabar checks

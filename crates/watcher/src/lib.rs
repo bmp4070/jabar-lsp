@@ -1,6 +1,6 @@
 //! Noticing when the world changed underneath the index.
 //!
-//! # Why this watches almost nothing
+//! # Why the compiler watcher watches almost nothing
 //!
 //! The obvious design watches the source tree. On a megarepo that is the
 //! expensive, fragile thing: Linux needs one inotify watch per directory and
@@ -29,9 +29,8 @@
 //! What this misses: a source file changed by something that is neither the
 //! client nor git — a code generator run outside Bazel, a `sed` across the
 //! tree. Those surface at the next build or the next explicit refresh. Watching
-//! the whole tree to catch them would cost more than they are worth, and an
-//! explicit refresh request from the client is a better answer, since the
-//! client is the thing running the builds.
+//! the whole tree does not make compiler output current. The native index has
+//! its own source watcher to keep its disk-backed declarations current.
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -40,6 +39,9 @@ use crossbeam_channel::{Receiver, Sender, unbounded};
 use notify::RecursiveMode;
 use notify_debouncer_full::{DebounceEventResult, Debouncer, RecommendedCache, new_debouncer};
 use paths::AbsPath;
+
+mod source;
+pub use source::{PathChange, SourceChange, SourceWatcher};
 
 /// How long to wait for a burst to settle.
 ///
