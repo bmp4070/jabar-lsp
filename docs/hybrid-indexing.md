@@ -17,7 +17,7 @@ jabar coverage
 | `auto` | Default. Discover SCIP and supplement it with Java declarations. Fall back to declarations when no shards are available. |
 | `native` | Index source only. Skip Bazel discovery and automatic builds. |
 | `scip` | Require an existing or explicitly built compiler index. |
-| `hybrid` | Enable both sources of evidence. The current routing policy matches auto. |
+| `hybrid` | Enable both backends and serve native declarations as soon as the first batch commits. |
 
 Use `jabar start --mode native` or set `index.mode` in initialization options.
 The first launcher selects the mode for the shared daemon. Stop the daemon
@@ -25,6 +25,24 @@ before changing it. Only `index.auto=true` authorizes a startup build.
 `jabar reindex --target //java/com/acme/core:core` explicitly schedules a
 Bazel build. `jabar reindex --file src/Service.java` prioritizes a local Java
 file. Both return scheduling acknowledgments. Check status for progress.
+
+## Queries during startup and rescans
+
+Hybrid and auto start source discovery alongside compiler loading. An outline
+can use the open buffer or workspace file immediately. Both modes can return
+symbols as soon as the first source batch is available. During startup,
+`indexLoaded` can be true and `startupState` can still be `loading`. Check
+`indexBackend` for `sqlite` or `memory` when you need compiler results.
+Compiler-dependent operations and requests with `requireCompiler` or
+`requireSemantic` wait for compiler startup to finish. An early declaration
+page has partial coverage. A change of generation can expire its cursor.
+
+`native.initialScanComplete` records whether discovery has finished at least
+once for the configured source selection. A first scan can return
+`index_loading` for a missing symbol. During later scans the same query
+returns `no_match` with `freshness: checking` and partial coverage. This
+describes the published declarations and cannot establish repository-wide
+absence. Changing the include or exclude rules resets the completion marker.
 
 ## Evidence and pagination
 

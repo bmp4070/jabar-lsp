@@ -139,18 +139,18 @@ fn expired() -> Value {
     json!({"status":"cursor_expired","retryable":true,"message":"The query or index changed. Restart without a cursor."})
 }
 
-impl Server {
+impl QueryContext<'_> {
     pub(super) fn coverage_report(&self, params: Value) -> Result<Value, RequestError> {
-        let mut report = json!({"source":self.source.as_ref().map(SourceIndex::progress),"build":self.coverage,
-            "scip":{"state":"unknown","shards":self.index_shards.as_ref().map(Vec::len),"shardsVerified":self.shards_verified,"targets":self.config.index.targets},
-            "staleDocuments":self.external_stale.len()+self.stale_documents.len()});
+        let mut report = json!({"source":self.state.source.as_ref().map(SourceIndex::progress),"build":self.state.coverage.as_deref(),
+            "scip":{"state":"unknown","shards":self.state.index_shards.as_deref().map(Vec::len),"shardsVerified":self.state.shards_verified,"targets":self.state.config.index.targets},
+            "staleDocuments":self.state.external_stale.lock().unwrap().len()+self.session.stale_documents.len()});
         #[cfg(feature = "native-semantic")]
         if let Some(snapshot) =
-            self.source.as_ref().and_then(|s| s.semantic.lock().unwrap().clone())
+            self.state.source.as_ref().and_then(|s| s.semantic.lock().unwrap().clone())
         {
             report["nativeSemantic"] = json!({"state":"partial","analysed":snapshot.files().len()});
         }
-        let Some(build) = &self.coverage else { return Ok(report) };
+        let Some(build) = &self.state.coverage else { return Ok(report) };
         if params["tests"] == true {
             report["build"] = Value::Null;
             report["warning"] = json!("The build report does not classify test targets");
@@ -189,14 +189,14 @@ impl Server {
             if !(1..=5000).contains(&limit) {
                 return Err(RequestError::new(ErrorCode::InvalidParams, "invalid limit".into()));
             }
-            let key = self.reference_cursor_keys.hash_one((
+            let key = self.state.reference_cursor_keys.hash_one((
                 self.query_generation(),
                 target,
                 params["failed"] == true,
                 params["unindexed"] == true,
             ));
             let offset = match params["cursor"].as_str() {
-                Some(token) => match parse_cursor(&self.reference_cursor_keys, key, token) {
+                Some(token) => match parse_cursor(&self.state.reference_cursor_keys, key, token) {
                     Some(n) => n,
                     None => return Ok(expired()),
                 },
@@ -211,24 +211,25 @@ impl Server {
             report["truncated"] = json!(end < total);
             report["results"] = json!(results);
             report["nextCursor"] =
-                json!((end < total).then(|| cursor(&self.reference_cursor_keys, key, end)));
+                json!((end < total).then(|| cursor(&self.state.reference_cursor_keys, key, end)));
         }
         Ok(report)
     }
 
     fn query_generation(&self) -> String {
         let mut overlays: Vec<_> = self
+            .session
             .documents
             .iter()
             .map(|(path, doc)| (path.to_string(), doc.version, &doc.text))
             .collect();
         overlays.sort_unstable();
-        let revision = self.source.as_ref().map(|s| s.progress().revision);
-        let key = self.reference_cursor_keys.hash_one((
-            self.cache_epoch.load(Ordering::SeqCst),
+        let revision = self.state.source.as_ref().map(|s| s.progress().revision);
+        let key = self.state.reference_cursor_keys.hash_one((
+            self.epoch,
             revision,
             overlays,
-            self.encoding == PositionEncoding::Utf8,
+            self.session.encoding == PositionEncoding::Utf8,
         ));
         format!("{key:016x}")
     }
@@ -237,7 +238,7 @@ impl Server {
         let options: Options = serde_json::from_value(params.clone())?;
         let generation = self.query_generation();
         let Some(page) =
-            Page::parse(&self.reference_cursor_keys, &generation, &mut params, &options)?
+            Page::parse(&self.state.reference_cursor_keys, &generation, &mut params, &options)?
         else {
             return Ok(expired());
         };
@@ -279,8 +280,8 @@ impl Server {
         page: &Page,
         answer: &mut QueryResult,
     ) -> Result<(), RequestError> {
-        if !self.has_index() {
-            answer.status = if self.startup_running {
+        if !(self.state.has_index() || op == Operation::Outline && self.state.direct_outline()) {
+            answer.status = if self.state.startup.loading() {
                 QueryStatus::IndexLoading
             } else {
                 QueryStatus::IndexUnavailable
@@ -295,7 +296,7 @@ impl Server {
         {
             return Ok(());
         }
-        let compiler = self.sqlite.is_some() || self.index.is_some();
+        let compiler = self.state.has_compiler();
         if !compiler && !op.syntax() {
             answer.status = QueryStatus::Unsupported;
             answer.warnings.push("This operation requires a semantic backend".into());
@@ -307,7 +308,7 @@ impl Server {
             self.compiler_query(op, params, page, answer)?;
         }
         if answer.backends.contains(&BackendKind::Scip)
-            && self.coverage.as_ref().is_some_and(|c| c.state == "partial")
+            && self.state.coverage.as_ref().is_some_and(|c| c.state == "partial")
         {
             answer.coverage.state = CoverageState::Partial;
             answer.warnings.push("The last recorded Bazel build was partial".into());
@@ -335,10 +336,7 @@ impl Server {
                 | Operation::Callers
                 | Operation::Callees
         );
-        if !positional
-            || params.get("position").is_none()
-            || self.index.is_none() && self.sqlite.is_none()
-        {
+        if !positional || params.get("position").is_none() || !self.state.has_compiler() {
             return Ok(false);
         }
         let Ok(doc) =
@@ -356,16 +354,20 @@ impl Server {
         }
         let position =
             crate::line_index::LinePosition::new(doc.position.line, doc.position.character);
-        let read = file_reader(&self.documents, root);
+        let read = file_reader(&self.session.documents, root);
         let view = self.position_view(
             &relative,
             position,
             &read,
             symbol_index::disk::Query::Declarations,
         )?;
-        let Some(found) =
-            handlers::ambiguous_candidates(&view, &relative, position, self.encoding, &read)
-        else {
+        let Some(found) = handlers::ambiguous_candidates(
+            &view,
+            &relative,
+            position,
+            self.session.encoding,
+            &read,
+        ) else {
             return Ok(false);
         };
         answer.status = QueryStatus::Ambiguous;
@@ -382,7 +384,7 @@ impl Server {
     /// Reports the source provenance this request established and lets only
     /// compiler-verified evidence raise freshness.
     fn record_provenance(&self, answer: &mut QueryResult) {
-        let summary = self.observations.request_summary();
+        let summary = self.provenance.request_summary();
         let compiler = answer.resolution == ResolutionKind::CompilerIndexed;
         // Nothing consulted is vacuously verified only when nothing was
         // returned AND every shard that could have held a match has an
@@ -390,7 +392,7 @@ impl Server {
         // the compiler never vouched for. A non-empty answer must name the
         // files it relies on.
         let report =
-            summary.report(answer.results.is_empty() && self.observations.fully_manifested());
+            summary.report(answer.results.is_empty() && self.state.observations.fully_manifested());
         if compiler
             && report.compiler_input_verified
             && summary.total() > 0
@@ -428,6 +430,7 @@ impl Server {
         page: &Page,
         answer: &mut QueryResult,
     ) -> Result<(), RequestError> {
+        let progress = self.state.source.as_ref().map(SourceIndex::progress);
         let (rows, total, source_count) = if op == Operation::Symbol {
             let results = self.workspace_symbol(params, page.range().end)?;
             let count = results.source_count.saturating_sub(page.offset).min(page.limit);
@@ -441,15 +444,44 @@ impl Server {
             let (rows, source) = self.document_symbols(params)?;
             (rows, None, if source { page.limit } else { 0 })
         };
-        page.set(answer, &self.reference_cursor_keys, rows, total, false);
+        page.set(answer, &self.state.reference_cursor_keys, rows, total, false);
         self.declaration_evidence(answer, source_count);
+        if self.state.startup.loading() && !self.state.has_compiler() {
+            answer
+                .warnings
+                .push("Compiler index is loading. Showing source declarations only".into());
+        }
+        if op == Operation::Symbol
+            && let Some(progress) = progress
+        {
+            if progress.error.is_some() || progress.scanning {
+                answer.freshness = Freshness::Checking;
+                answer.coverage.state = CoverageState::Partial;
+                if progress.error.is_some() {
+                    answer
+                        .warnings
+                        .push("Source discovery failed. Results may be incomplete".into());
+                } else if progress.initial_scan_complete {
+                    answer.warnings.push("Source reconciliation is in progress".into());
+                } else {
+                    answer.warnings.push("Source discovery is in progress".into());
+                }
+            }
+            if !progress.initial_scan_complete && answer.results.is_empty() {
+                answer.status = if progress.scanning {
+                    QueryStatus::IndexLoading
+                } else {
+                    QueryStatus::IndexUnavailable
+                };
+            }
+        }
         Ok(())
     }
 
     fn outline_available(&self, uri: &lsp_types::Url) -> bool {
-        let Some((root, path)) = self.resolve_query(uri) else { return false };
-        self.documents.is_open(&VfsPath::Real(root.join(&path)))
-            || self.observations.contains(&path)
+        let Some((root, path)) = self.resolve_outline(uri) else { return false };
+        self.session.documents.is_open(&VfsPath::Real(root.join(&path)))
+            || self.state.observations.contains(&path)
             || paths::workspace::checked_path(Path::new(root.as_str()), Path::new(&path))
                 .ok()
                 .and_then(|file| file.metadata().ok())
@@ -466,7 +498,7 @@ impl Server {
             row["backend"] = json!(backend);
             row["resolution"] = json!(resolution);
         }
-        let compiler = self.sqlite.is_some() || self.index.is_some();
+        let compiler = self.state.has_compiler();
         if compiler
             && (source_count < answer.results.len()
                 || (source_count == 0 && answer.results.is_empty()))
@@ -481,13 +513,6 @@ impl Server {
             answer.coverage.scope = "source_declarations";
             if !compiler && !answer.results.is_empty() {
                 answer.freshness = Freshness::Current;
-            }
-        }
-        if self.source.as_ref().is_some_and(|s| s.progress().scanning) {
-            answer.freshness = Freshness::Checking;
-            answer.warnings.push("Source discovery is in progress".into());
-            if answer.results.is_empty() {
-                answer.status = QueryStatus::IndexLoading;
             }
         }
     }
@@ -510,7 +535,7 @@ impl Server {
                     _ => self.hover(params)?,
                 };
                 if !rows.is_null() && rows != json!([]) {
-                    page.set(answer, &self.reference_cursor_keys, rows, None, false);
+                    page.set(answer, &self.state.reference_cursor_keys, rows, None, false);
                 }
             }
             _ => unreachable!("declarations handled separately"),
@@ -551,8 +576,8 @@ impl Server {
             answer.next_cursor = Some(format!(
                 "{}:{}",
                 cursor(
-                    &self.reference_cursor_keys,
-                    self.reference_cursor_keys.hash_one((page.key, &token.tag)),
+                    &self.state.reference_cursor_keys,
+                    self.state.reference_cursor_keys.hash_one((page.key, &token.tag)),
                     token.ordinal
                 ),
                 token.tag
@@ -589,7 +614,7 @@ impl Server {
             CallDirection::Outgoing
         };
         let (rows, total) = self.call_hierarchy(json!({"item":item}), direction, page.range())?;
-        page.set(answer, &self.reference_cursor_keys, rows, Some(total), true);
+        page.set(answer, &self.state.reference_cursor_keys, rows, Some(total), true);
         Ok(())
     }
 
@@ -638,30 +663,30 @@ impl Server {
         ));
         if native.resolved {
             answer.resolution = ResolutionKind::NativeResolved;
-            page.set(answer, &self.reference_cursor_keys, native.value, None, false);
+            page.set(answer, &self.state.reference_cursor_keys, native.value, None, false);
         }
         Ok(true)
     }
 
     #[cfg(feature = "native-semantic")]
     fn prefer_native(&self) -> bool {
-        if self.config.index.native.semantic_engine.as_deref() != Some("ristretto") {
+        if self.state.config.index.native.semantic_engine.as_deref() != Some("ristretto") {
             return false;
         }
-        let Some(source) = &self.source else { return false };
-        if self.sqlite.is_none() && self.index.is_none() {
+        let Some(source) = &self.state.source else { return false };
+        if !self.state.has_compiler() {
             return true;
         }
-        if !self.stale_documents.is_empty() {
+        if !self.session.stale_documents.is_empty() {
             return true;
         }
-        let Some(root) = &self.workspace_root else { return false };
+        let Some(root) = &self.state.workspace_root else { return false };
         let snapshot = source.semantic.lock().unwrap().clone();
         snapshot.is_some_and(|s| {
             s.files().iter().any(|file| {
                 let path = file.path().to_string_lossy();
-                !self.observations.contains(&path)
-                    || self.observations.stale_unrecorded(Path::new(root.as_str()), &path)
+                !self.state.observations.contains(&path)
+                    || self.provenance.stale_unrecorded(Path::new(root.as_str()), &path)
             })
         })
     }

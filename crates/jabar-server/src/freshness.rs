@@ -20,9 +20,9 @@ use rusqlite::{Connection, params};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::{
+    cell::RefCell,
     collections::{BTreeMap, HashMap},
     path::Path,
-    sync::Mutex,
 };
 use symbol_index::ShardMetadata;
 
@@ -153,11 +153,10 @@ enum Current {
 
 /// State that lives for exactly one request, so a path is read and hashed at
 /// most once however many operations consult it.
-#[derive(Default)]
-struct RequestScope {
-    active: bool,
-    digests: HashMap<String, Current>,
-    seen: BTreeMap<String, (Provenance, bool)>,
+pub(crate) struct RequestScope<'a> {
+    baseline: &'a Observations,
+    digests: RefCell<HashMap<String, Current>>,
+    seen: RefCell<BTreeMap<String, (Provenance, bool)>>,
 }
 
 #[derive(Default)]
@@ -173,7 +172,6 @@ pub struct Observations {
     /// How many shards the loaded index was built from.
     shard_count: usize,
     pending: bool,
-    scope: Mutex<RequestScope>,
 }
 
 /// The digest of a workspace file as the server reads it.
@@ -265,20 +263,17 @@ impl Observations {
         self
     }
 
-    /// Starts memoizing digests. Every request must be bracketed by this and
-    /// [`Observations::end_request`] so no digest outlives the request that read it.
-    pub fn begin_request(&self) {
-        *self.scope.lock().unwrap() = RequestScope { active: true, ..RequestScope::default() };
+    /// Concurrent readers share the baseline, never a digest or an answer summary.
+    pub(crate) fn request(&self) -> RequestScope<'_> {
+        RequestScope { baseline: self, digests: Default::default(), seen: Default::default() }
     }
+}
 
-    pub fn end_request(&self) {
-        *self.scope.lock().unwrap() = RequestScope::default();
-    }
-
+impl RequestScope<'_> {
     /// The provenance of every file consulted since the request began.
     pub fn request_summary(&self) -> ProvenanceSummary {
         let mut summary = ProvenanceSummary::default();
-        for (provenance, observed) in self.scope.lock().unwrap().seen.values() {
+        for (provenance, observed) in self.seen.borrow().values() {
             summary.count(*provenance);
             summary.observation_available += usize::from(*observed);
         }
@@ -286,19 +281,11 @@ impl Observations {
     }
 
     fn current(&self, root: &Path, path: &str) -> Current {
-        {
-            let scope = self.scope.lock().unwrap();
-            if let Some(hit) = scope.digests.get(path) {
-                return hit.clone();
-            }
+        if let Some(hit) = self.digests.borrow().get(path) {
+            return hit.clone();
         }
-        // Hashing happens outside the lock so one slow file never blocks
-        // another thread asking about a different path.
         let read = read_current(root, path);
-        let mut scope = self.scope.lock().unwrap();
-        if scope.active {
-            scope.digests.insert(path.to_owned(), read.clone());
-        }
+        self.digests.borrow_mut().insert(path.to_owned(), read.clone());
         read
     }
 
@@ -306,7 +293,7 @@ impl Observations {
         self.evidence_of(root, path, true)
     }
 
-    /// Like [`Observations::stale`], but the file is not entered in the
+    /// Like [`RequestScope::stale`], but the file is not entered in the
     /// request's provenance summary. For routing decisions that look at files
     /// the answer will not necessarily use.
     #[cfg(any(test, feature = "native-semantic"))]
@@ -315,8 +302,8 @@ impl Observations {
     }
 
     fn evidence_of(&self, root: &Path, path: &str, record: bool) -> Evidence {
-        let observation = self.hashes.get(path);
-        let compiler = self.compiler.get(path);
+        let observation = self.baseline.hashes.get(path);
+        let compiler = self.baseline.compiler.get(path);
         let mut reason = None;
         let current = if observation.is_none() && compiler.is_none() {
             // Nothing to compare against: avoid reading a file we cannot judge.
@@ -361,17 +348,14 @@ impl Observations {
                     Provenance::UnchangedSinceObservation
                 }
             }
-            _ if self.pending => Provenance::Checking,
+            _ if self.baseline.pending => Provenance::Checking,
             _ => Provenance::Unknown,
         };
-        {
-            let mut scope = self.scope.lock().unwrap();
-            if record && scope.active {
-                scope.seen.insert(path.to_owned(), (provenance, observation.is_some()));
-            }
+        if record {
+            self.seen.borrow_mut().insert(path.to_owned(), (provenance, observation.is_some()));
         }
         Evidence {
-            generation: self.generation.clone(),
+            generation: self.baseline.generation.clone(),
             path: path.to_owned(),
             compiler_input_hash: match compiler {
                 Some(CompilerInput::Hash(h)) => Some(h.clone()),
@@ -388,7 +372,7 @@ impl Observations {
     }
 
     fn newer_than_shards(&self, root: &Path, path: &str) -> bool {
-        match (self.newest_shard_ns, modified_ns(root, path)) {
+        match (self.baseline.newest_shard_ns, modified_ns(root, path)) {
             (Some(shards), Some(file)) => file > shards,
             _ => false,
         }
@@ -398,7 +382,9 @@ impl Observations {
     pub fn stale(&self, root: &Path, path: &str) -> bool {
         self.evidence(root, path).provenance.known_stale()
     }
+}
 
+impl Observations {
     pub fn contains(&self, path: &str) -> bool {
         self.hashes.contains_key(path)
     }
@@ -563,7 +549,10 @@ mod tests {
         let second = load(&shards);
         assert_eq!(second.manifests(), (1, 0));
         assert!(second.fully_manifested());
-        assert_eq!(second.evidence(dir.path(), PATH).provenance, Provenance::CompilerInputVerified);
+        assert_eq!(
+            second.request().evidence(dir.path(), PATH).provenance,
+            Provenance::CompilerInputVerified
+        );
     }
 
     #[test]
@@ -585,7 +574,7 @@ mod tests {
         assert_eq!(observations.manifests(), (0, 1));
         assert!(!observations.fully_manifested());
         assert_ne!(
-            observations.evidence(dir.path(), PATH).provenance,
+            observations.request().evidence(dir.path(), PATH).provenance,
             Provenance::CompilerInputVerified
         );
     }
@@ -596,22 +585,21 @@ mod tests {
         // `stale`, filling the summary with files the answer never used.
         let dir = workspace();
         let observations = observed(dir.path(), u64::MAX);
-        observations.begin_request();
-        assert!(!observations.stale_unrecorded(dir.path(), PATH));
-        assert_eq!(observations.request_summary().total(), 0);
-        assert!(!observations.stale(dir.path(), PATH));
-        assert_eq!(observations.request_summary().total(), 1);
-        observations.end_request();
+        let request = observations.request();
+        assert!(!request.stale_unrecorded(dir.path(), PATH));
+        assert_eq!(request.request_summary().total(), 0);
+        assert!(!request.stale(dir.path(), PATH));
+        assert_eq!(request.request_summary().total(), 1);
     }
 
     #[test]
     fn an_unchanged_observation_is_never_reported_as_compiler_verified() {
         let dir = workspace();
         let observations = observed(dir.path(), u64::MAX);
-        let evidence = observations.evidence(dir.path(), PATH);
+        let evidence = observations.request().evidence(dir.path(), PATH);
         assert_eq!(evidence.provenance, Provenance::UnchangedSinceObservation);
         assert!(evidence.compiler_input_hash.is_none());
-        assert!(!observations.stale(dir.path(), PATH));
+        assert!(!observations.request().stale(dir.path(), PATH));
     }
 
     #[test]
@@ -620,10 +608,10 @@ mod tests {
         let observations = observed(dir.path(), u64::MAX);
         std::fs::write(dir.path().join(PATH), "class PaymentService { int x; }").unwrap();
         assert_eq!(
-            observations.evidence(dir.path(), PATH).provenance,
+            observations.request().evidence(dir.path(), PATH).provenance,
             Provenance::ChangedSinceObservation
         );
-        assert!(observations.stale(dir.path(), PATH));
+        assert!(observations.request().stale(dir.path(), PATH));
     }
 
     #[test]
@@ -632,7 +620,7 @@ mod tests {
         // server look. The observation matches the file, not the compiler.
         let dir = workspace();
         let observations = observed(dir.path(), 1);
-        let evidence = observations.evidence(dir.path(), PATH);
+        let evidence = observations.request().evidence(dir.path(), PATH);
         assert_eq!(evidence.provenance, Provenance::Unknown);
         assert!(evidence.reason.unwrap().contains("modified after the index"));
         assert!(!evidence.provenance.known_stale());
@@ -648,7 +636,7 @@ mod tests {
         // Even though the file is newer than the shard, the compiler's own
         // record settles it.
         assert_eq!(
-            verified.evidence(dir.path(), PATH).provenance,
+            verified.request().evidence(dir.path(), PATH).provenance,
             Provenance::CompilerInputVerified
         );
         let mismatched = observed(dir.path(), u64::MAX).with_compiler_inputs(
@@ -656,12 +644,12 @@ mod tests {
                 .into_iter()
                 .collect(),
         );
-        let evidence = mismatched.evidence(dir.path(), PATH);
+        let evidence = mismatched.request().evidence(dir.path(), PATH);
         // The observation equals the file, so a pure observation would call
         // this unchanged. The compiler record is what exposes the edit.
         assert_eq!(evidence.observation_hash, evidence.current_hash);
         assert_eq!(evidence.provenance, Provenance::CompilerInputMismatch);
-        assert!(mismatched.stale(dir.path(), PATH));
+        assert!(mismatched.request().stale(dir.path(), PATH));
     }
 
     #[test]
@@ -670,7 +658,7 @@ mod tests {
         let observations = observed(dir.path(), u64::MAX).with_compiler_inputs(
             [(PATH.to_owned(), CompilerInput::Conflict)].into_iter().collect(),
         );
-        let evidence = observations.evidence(dir.path(), PATH);
+        let evidence = observations.request().evidence(dir.path(), PATH);
         assert_eq!(evidence.provenance, Provenance::Unknown);
         assert!(evidence.reason.unwrap().contains("conflicting"));
     }
@@ -680,15 +668,18 @@ mod tests {
         let dir = workspace();
         let observations = observed(dir.path(), u64::MAX);
         std::fs::remove_file(dir.path().join(PATH)).unwrap();
-        assert_eq!(observations.evidence(dir.path(), PATH).provenance, Provenance::Missing);
-        assert!(observations.stale(dir.path(), PATH));
         assert_eq!(
-            observations.evidence(dir.path(), "src/Other.java").provenance,
+            observations.request().evidence(dir.path(), PATH).provenance,
+            Provenance::Missing
+        );
+        assert!(observations.request().stale(dir.path(), PATH));
+        assert_eq!(
+            observations.request().evidence(dir.path(), "src/Other.java").provenance,
             Provenance::Unknown
         );
-        assert!(!observations.stale(dir.path(), "src/Other.java"));
+        assert!(!observations.request().stale(dir.path(), "src/Other.java"));
         assert_eq!(
-            Observations::pending().evidence(dir.path(), PATH).provenance,
+            Observations::pending().request().evidence(dir.path(), PATH).provenance,
             Provenance::Checking
         );
     }
@@ -697,17 +688,20 @@ mod tests {
     fn a_request_reads_each_file_once_and_never_reuses_a_digest_across_requests() {
         let dir = workspace();
         let observations = observed(dir.path(), u64::MAX);
-        observations.begin_request();
-        assert!(!observations.stale(dir.path(), PATH));
+        let request = observations.request();
+        assert!(!request.stale(dir.path(), PATH));
         // An edit mid-request is not observed: the request has one view.
         std::fs::write(dir.path().join(PATH), "class PaymentService { int x; }").unwrap();
-        assert!(!observations.stale(dir.path(), PATH));
-        assert_eq!(observations.request_summary().unchanged_since_observation, 1);
-        observations.end_request();
-        // The next request sees the edit; outside a request nothing is cached.
-        assert!(observations.stale(dir.path(), PATH));
+        assert!(!request.stale(dir.path(), PATH));
+        assert_eq!(request.request_summary().unchanged_since_observation, 1);
+        // Overlapping daemon requests see independent content and summaries.
+        let other = observations.request();
+        assert!(other.stale(dir.path(), PATH));
+        assert_eq!(other.request_summary().changed_since_observation, 1);
+        assert!(!request.stale(dir.path(), PATH));
+        assert_eq!(request.request_summary().changed_since_observation, 0);
         std::fs::write(dir.path().join(PATH), "class PaymentService {}").unwrap();
-        assert!(!observations.stale(dir.path(), PATH));
+        assert!(!observations.request().stale(dir.path(), PATH));
     }
 
     #[test]
@@ -718,10 +712,10 @@ mod tests {
         // Same shards: the persisted baseline is kept, so the edit is seen.
         let second = observed(dir.path(), u64::MAX);
         assert_eq!(first.generation(), second.generation());
-        assert!(second.stale(dir.path(), PATH));
+        assert!(second.request().stale(dir.path(), PATH));
         // A rebuilt shard set is a new generation and a new baseline.
         let third = observed(dir.path(), u64::MAX - 1);
         assert_ne!(first.generation(), third.generation());
-        assert!(!third.stale(dir.path(), PATH));
+        assert!(!third.request().stale(dir.path(), PATH));
     }
 }

@@ -6,19 +6,20 @@ struct CompilerMatches {
     disk: Option<(SymbolIndex, usize)>,
 }
 
-impl Server {
+impl QueryContext<'_> {
     pub(super) fn workspace_symbol(
         &mut self,
         params: serde_json::Value,
         limit: usize,
     ) -> Result<handlers::SearchResults, RequestError> {
         let params: lsp_types::WorkspaceSymbolParams = serde_json::from_value(params)?;
-        let telemetry = Arc::clone(&self.telemetry);
+        let telemetry = Arc::clone(&self.state.telemetry);
         let mut guard = telemetry.start(telemetry::Op::WorkspaceSymbol);
-        guard.at_revision(self.vfs.revision().as_u64());
-        let Some(root) = self.workspace_root.clone().filter(|_| self.has_index()) else {
+        guard.at_revision(self.revision);
+        let Some(root) = self.state.workspace_root.clone().filter(|_| self.state.has_index())
+        else {
             guard.finish(handlers::index_unavailable_outcome());
-            return Err(self.index_not_ready());
+            return Err(self.state.index_not_ready());
         };
         let query = &params.query;
         let (mut live, mut hidden) = self.overlay_declarations(&root);
@@ -29,15 +30,16 @@ impl Server {
         hidden.extend(stale);
         let hidden: Vec<_> = hidden.into_iter().collect();
         let empty = SymbolIndex::default();
-        let index = disk.as_ref().map(|(view, _)| view).or(self.index.as_deref()).unwrap_or(&empty);
+        let index =
+            disk.as_ref().map(|(view, _)| view).or(self.state.index.as_deref()).unwrap_or(&empty);
         let mut results = handlers::search_page(
             index,
             &live,
             &hidden,
             query,
             &root,
-            self.encoding,
-            file_reader(&self.documents, &root),
+            self.session.encoding,
+            file_reader(&self.session.documents, &root),
             limit,
         );
         results.total += native_count;
@@ -51,14 +53,14 @@ impl Server {
     fn overlay_declarations(&mut self, root: &AbsPath) -> (Vec<Definition>, FxHashSet<String>) {
         let mut hidden = FxHashSet::default();
         let mut live = Vec::new();
-        for (path, doc) in self.documents.iter() {
+        for (path, doc) in self.session.documents.iter() {
             let Some(relative) = path.as_real().and_then(|abs| abs.strip_prefix(root)) else {
                 continue;
             };
             hidden.insert(relative.as_str().to_owned());
             live.extend(self.overlay.parse(relative.as_str(), &doc.text));
         }
-        for path in &self.stale_documents {
+        for path in &self.session.stale_documents {
             let Some(relative) = path.as_real().and_then(|abs| abs.strip_prefix(root)) else {
                 continue;
             };
@@ -86,18 +88,22 @@ impl Server {
         hidden: &mut FxHashSet<String>,
         live: &mut Vec<Definition>,
     ) -> Result<usize, RequestError> {
-        let Some(source) = &self.source else { return Ok(0) };
+        let Some(source) = &self.state.source else { return Ok(0) };
         let mut checked = rustc_hash::FxHashMap::default();
         let root = Path::new(root.as_str());
         let (defs, total) = source
-            .search(query, limit, |path| {
+            .search(query, limit, |db, path| {
                 if hidden.contains(path) {
                     return false;
                 }
-                *checked.entry(path.to_owned()).or_insert_with(|| {
-                    (!self.observations.contains(path) || self.observations.stale(root, path))
-                        && source.matches_disk(root, path)
-                })
+                if let Some(&accepted) = checked.get(path) {
+                    return accepted;
+                }
+                let accepted = (!self.state.observations.contains(path)
+                    || self.provenance.stale(root, path))
+                    && source.matches_disk(db, root, path);
+                checked.insert(path.to_owned(), accepted);
+                accepted
             })
             .map_err(|err| RequestError::new(ErrorCode::RequestFailed, err.to_string()))?;
         // Ownership is per file, including matches beyond this page.
@@ -118,22 +124,24 @@ impl Server {
         let mut checked = FxHashSet::default();
         let mut verify = |path: &str| {
             if checked.insert(path.to_owned())
-                && self.observations.stale(Path::new(root.as_str()), path)
+                && self.provenance.stale(Path::new(root.as_str()), path)
             {
                 stale.insert(path.to_owned());
             }
             !stale.contains(path) && !hidden.contains(path)
         };
-        if let Some(index) = &self.index {
+        if let Some(index) = &self.state.index {
             index.search_limited(query, 0, |def| verify(&def.path));
         }
         let disk = self
+            .state
             .sqlite
             .as_ref()
             .map(|hit| hit.index.search_filtered(query, limit, verify))
             .transpose()?;
-        self.external_stale.retain(|path| !checked.contains(path));
-        self.external_stale.extend(stale.iter().cloned());
+        let mut external = self.state.external_stale.lock().unwrap();
+        external.retain(|path| !checked.contains(path));
+        external.extend(stale.iter().cloned());
         Ok(CompilerMatches { stale, disk })
     }
 
@@ -144,7 +152,7 @@ impl Server {
         hidden: &FxHashSet<String>,
         live: &mut Vec<Definition>,
     ) {
-        if self.source.is_none() {
+        if self.state.source.is_none() {
             return;
         }
         let mut pending: Vec<_> = stale.difference(hidden).collect();

@@ -10,6 +10,7 @@ use sha2::{Digest, Sha256};
 use std::fs::{self, File};
 use std::io::Read;
 use std::path::Path;
+use std::sync::{Mutex, OnceLock};
 
 const APPLICATION_ID: i64 = 0x4a_42_52_44;
 // 7: occurrences carry their SCIP roles, so equal-range selection is semantic
@@ -289,10 +290,12 @@ fn reuse_piece(
 }
 
 pub struct DiskDefinitionIndex {
-    db: Vec<Connection>,
+    // One lock per immutable piece. Hold it only to fetch bytes, never
+    // while decoding, scanning catalogs or checking the workspace.
+    db: Vec<Mutex<Connection>>,
     names: Vec<navigation::Catalog>,
     segments: Option<Segments>,
-    paths: Vec<std::cell::OnceCell<Vec<String>>>,
+    paths: Vec<OnceLock<Vec<String>>>,
     count: usize,
 }
 impl DiskDefinitionIndex {
@@ -498,7 +501,7 @@ impl DiskDefinitionIndex {
             }
             count +=
                 connection.query_row("SELECT n FROM stats", [], |r| r.get::<_, u32>(0))? as usize;
-            db.push(connection);
+            db.push(Mutex::new(connection));
         }
         if let Some(s) = &segments {
             count = count
@@ -535,6 +538,7 @@ impl DiskDefinitionIndex {
     }
     pub fn verify_integrity(&self) -> Result<(), Error> {
         for db in &self.db {
+            let db = db.lock().map_err(|_| Error::InvalidFormat)?;
             let mut stmt = db.prepare("PRAGMA integrity_check")?;
             let mut rows = stmt.query([])?;
             let mut count = 0;
@@ -606,10 +610,10 @@ mod tests {
         def.path = "src/東京.java".into();
         index.insert(def);
         DiskDefinitionIndex::create_new(&path, &index, || true).unwrap();
+        let db = DiskDefinitionIndex::open(&path).unwrap();
         std::thread::scope(|scope| {
             for _ in 0..4 {
                 scope.spawn(|| {
-                    let db = DiskDefinitionIndex::open(&path).unwrap();
                     let mut view = db.file_view("src/東京.java").unwrap();
                     assert_eq!(view.symbol_at("src/東京.java", 3, 42), Some(long.as_str()));
                     assert_eq!(view.symbol_at("src/東京.java", 4, 1), None);

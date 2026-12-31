@@ -9,12 +9,14 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use jabar_server::server::DAEMON_WAIT as WAIT;
-use lsp_server::{Connection, Message, Notification, Request};
+use jabar_server::server::Daemon;
 use lsp_types::Url;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 pub(crate) mod shared;
+mod transport;
+use transport::Client;
 
 const HELP: &str = "jabar [--root DIR] COMMAND
   --shared                      Connect a stdio LSP client to the workspace daemon
@@ -237,9 +239,20 @@ fn exchange(root: &Path, pipe: &Path, args: &Value, options: Option<&Value>) -> 
     // Probe with a small status request while loading. A shared stdio
     // query may include several open files and should only cross twice.
     let mut probing = false;
-    let definition = args.pointer("/request/method").and_then(Value::as_str)
-        == Some("textDocument/definition")
-        || args.get(0).and_then(Value::as_str) == Some("definition");
+    let cli = args.as_array().map(Vec::as_slice).unwrap_or_default();
+    let command = cli.get(usize::from(args[0] == "explain")).and_then(Value::as_str);
+    let native_lookup = (matches!(command, Some("symbol" | "outline" | "--file"))
+        || matches!(
+            args.pointer("/request/method").and_then(Value::as_str),
+            Some("workspace/symbol" | "jabar/symbols" | "textDocument/documentSymbol")
+        )
+        || matches!(
+            args.pointer("/request/params/operation").and_then(Value::as_str),
+            Some("symbol" | "outline")
+        ))
+        && !cli.iter().any(|arg| arg == "--require-compiler" || arg == "--require-semantic")
+        && args["request"]["params"]["requireSemantic"] != true
+        && args["request"]["params"]["requireCompiler"] != true;
     let mutation = args.get(0).and_then(Value::as_str) == Some("reindex")
         || args.pointer("/request/method").and_then(Value::as_str) == Some("jabar/reindex");
     let status = json!(["status"]);
@@ -307,8 +320,11 @@ fn exchange(root: &Path, pipe: &Path, args: &Value, options: Option<&Value>) -> 
                     match result {
                         Ok(state) if probing => {
                             probing = state["startupState"] == "loading"
-                                && state["indexLoaded"] != true
-                                && !(definition && state["definitionIndexLoaded"] == true);
+                                && !(native_lookup && state["native"].is_object())
+                                && !matches!(
+                                    state["indexBackend"].as_str(),
+                                    Some("sqlite" | "memory")
+                                );
                             if probing {
                                 std::thread::sleep(Duration::from_millis(100));
                             }
@@ -325,7 +341,10 @@ fn exchange(root: &Path, pipe: &Path, args: &Value, options: Option<&Value>) -> 
                 Err(e) if e.kind() == ErrorKind::NotFound => {}
                 Err(e) => return Err(e.into()),
             }
-            if delay >= Duration::from_millis(100)
+            // Stop removes the FIFO and releases the lock before acknowledging.
+            // Its private reply is still valid until the request deadline.
+            if command != Some("stop")
+                && delay >= Duration::from_millis(100)
                 && !same_daemon(pipe, &writer)
                 && !response.exists()
             {
@@ -398,7 +417,7 @@ fn serve(root: &Path, pipe: &Path, options: Value) -> Result<()> {
     } else {
         options
     };
-    serde_json::from_value::<jabar_server::config::Config>(options.clone())?;
+    let config = serde_json::from_value::<jabar_server::config::Config>(options)?;
     let idle = seconds("JABAR_IDLE_SECS", if background.is_some() { 1800 } else { 0 })?;
     let lock = File::options()
         .write(true)
@@ -407,17 +426,9 @@ fn serve(root: &Path, pipe: &Path, options: Value) -> Result<()> {
         .open(pipe.with_extension("lock"))?;
     lock.try_lock().context("workspace server already running")?;
     let listener = listen(pipe)?;
-    let (client, server) = Connection::memory();
-    let worker = std::thread::spawn(move || jabar_server::server::run_daemon(server));
-    let uri = Url::from_directory_path(root).map_err(|_| anyhow!("invalid workspace path"))?;
-    request(
-        &client,
-        "initialize",
-        json!({
-            "processId":null, "rootUri":uri, "capabilities":{}, "initializationOptions":options,
-        }),
-    )?;
-    notify(&client, "initialized")?;
+    let root_path = paths::AbsPathBuf::try_from(root.to_str().context("invalid workspace path")?)
+        .map_err(|_| anyhow!("expected an absolute workspace path"))?;
+    let (daemon, worker) = Daemon::start(root_path, config);
     println!("{}", json!({"pid":std::process::id(), "root":root}));
     std::io::stdout().flush()?;
     let (tx, rx) = crossbeam_channel::bounded(128);
@@ -428,74 +439,31 @@ fn serve(root: &Path, pipe: &Path, options: Value) -> Result<()> {
             }
         }
     });
-    loop {
-        let name = if idle.is_zero() {
-            rx.recv()?
-        } else {
-            match rx.recv_timeout(idle) {
-                Ok(line) => line,
-                Err(crossbeam_channel::RecvTimeoutError::Timeout) => break,
-                Err(e) => return Err(e.into()),
-            }
-        }?;
-        if !name.starts_with("query-") || name.contains('/') {
-            continue;
-        }
-        let dir = pipe.parent().unwrap().join(name);
-        let mut stop = false;
-        let result = (|| -> Result<Value> {
-            let data = fs::read(dir.join("args"))?;
-            if data.first() == Some(&b'{') {
-                return shared::forward(&client, serde_json::from_slice(&data)?);
-            }
-            let args: Vec<String> = serde_json::from_slice(&data)?;
-            if matches!(args.as_slice(), [cmd] if cmd == "stop") {
-                stop = true;
-                return Ok(json!({"stopping":true}));
-            }
-            let mut result = query(&client, root, &args)?;
-            if matches!(args.as_slice(),[cmd] if cmd=="status") {
-                result["daemonPid"] = json!(std::process::id());
-            }
-            Ok(result)
-        })()
-        .map_err(|err| err.to_string());
-        let pending = dir.join("pending");
-        if fs::write(&pending, serde_json::to_vec(&result)?).is_ok() {
-            let _ = fs::rename(pending, dir.join("result"));
-        }
-        if stop {
-            break;
-        }
-    }
+    let stop = transport::listen(root, pipe, &daemon, rx, idle, transport::WORKERS)?;
+    daemon.stop()?;
+    worker.join().map_err(|_| anyhow!("workspace worker panicked"))??;
+    // An acknowledged stop must allow an immediate restart. Remove the old
+    // FIFO while we still own the lock so we cannot unlink its replacement.
     fs::remove_file(pipe)?;
-    request(&client, "shutdown", Value::Null)?;
-    notify(&client, "exit")?;
-    worker.join().map_err(|_| anyhow!("LSP worker panicked"))?
-}
-
-fn notify(client: &Connection, method: &str) -> Result<()> {
-    client.sender.send(Notification::new(method.to_owned(), json!({})).into())?;
+    drop(lock);
+    if let Some(dir) = stop {
+        transport::reply(&dir, Ok(json!({"stopping":true})));
+    }
     Ok(())
 }
 
-// The local listener serializes requests, so only one ID is outstanding.
-fn request(client: &Connection, method: &str, params: Value) -> Result<Value> {
-    client.sender.send(Request::new(1.into(), method.to_owned(), params).into())?;
-    loop {
-        if let Message::Response(response) = client.receiver.recv()? {
-            if let Some(error) = response.error {
-                if error.message == WAIT {
-                    bail!(WAIT);
-                }
-                bail!("{} (LSP {})", error.message, error.code);
-            }
-            return Ok(response.result.unwrap_or_default());
+fn request(client: &mut Client<'_>, method: &str, params: Value) -> Result<Value> {
+    let response = client.call(method, params)?;
+    if let Some(error) = response.error {
+        if error.message == WAIT {
+            bail!(WAIT);
         }
+        bail!("{} (LSP {})", error.message, error.code);
     }
+    Ok(response.result.unwrap_or_default())
 }
 
-fn query(client: &Connection, root: &Path, args: &[String]) -> Result<Value> {
+fn query(client: &mut Client<'_>, root: &Path, args: &[String]) -> Result<Value> {
     if let [cmd, flag, path] = args
         && cmd == "explain"
         && flag == "--file"
@@ -546,12 +514,20 @@ fn query(client: &Connection, root: &Path, args: &[String]) -> Result<Value> {
             request(client, "jabar/reindex", json!({"file":file}))
         }
         [cmd] if cmd == "reindex" => request(client, "jabar/reindex", json!({})),
-        [cmd] if cmd == "status" => request(client, "jabar/status", json!({})),
+        [cmd] if cmd == "status" => request(client, "jabar/status", json!({})).map(|mut state| {
+            state["daemonPid"] = json!(std::process::id());
+            state
+        }),
         _ => navigation(client, root, args, extended),
     }
 }
 
-fn navigation(client: &Connection, root: &Path, args: &[String], extended: bool) -> Result<Value> {
+fn navigation(
+    client: &mut Client<'_>,
+    root: &Path,
+    args: &[String],
+    extended: bool,
+) -> Result<Value> {
     let [command, subject, rest @ ..] = args else { bail!("{HELP}") };
     let command = command.as_str();
     let mut params = json!({});
@@ -649,7 +625,7 @@ fn navigation(client: &Connection, root: &Path, args: &[String], extended: bool)
     request(client, method, params)
 }
 
-fn collect_pages(client: &Connection, mut params: Value, mut result: Value) -> Result<Value> {
+fn collect_pages(client: &mut Client<'_>, mut params: Value, mut result: Value) -> Result<Value> {
     while let Some(token) = result["nextCursor"].as_str() {
         params["cursor"] = json!(token);
         let mut page = request(client, "jabar/query", params.clone())?;
