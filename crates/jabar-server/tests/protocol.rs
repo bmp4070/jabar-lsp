@@ -661,3 +661,355 @@ fn colocated_class_and_constructor_resolve_to_the_class_and_unrelated_collisions
     }
     harness.shutdown();
 }
+
+/// Scenario fixtures for source provenance. Everything is synthetic: one
+/// service class, one consumer, and a shard built from the first version of
+/// the service's source.
+mod provenance {
+    use super::*;
+    use sha2::{Digest, Sha256};
+    use std::path::Path;
+
+    const SERVICE: &str = "src/PaymentService.java";
+    const CLASS: &str = "semanticdb maven . . com/acme/pay/PaymentService#";
+    /// What the compiler read.
+    const V1: &str = "class PaymentService {\n}\n";
+    /// The same class after a edit that moves it down two lines.
+    const V2: &str = "// header\n\nclass PaymentService {\n}\n";
+
+    fn hex(bytes: &[u8]) -> String {
+        bytes.iter().map(|b| format!("{b:02x}")).collect()
+    }
+
+    fn sha(text: &str) -> String {
+        hex(&Sha256::digest(text.as_bytes()))
+    }
+
+    struct Fixture {
+        dir: tempfile::TempDir,
+    }
+
+    impl Fixture {
+        fn new(source: &str) -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            std::fs::create_dir_all(dir.path().join(".jabar/index")).unwrap();
+            std::fs::create_dir_all(dir.path().join("src")).unwrap();
+            std::fs::write(dir.path().join(SERVICE), source).unwrap();
+            Self { dir }
+        }
+
+        fn root(&self) -> lsp_types::Url {
+            lsp_types::Url::from_directory_path(self.dir.path()).unwrap()
+        }
+
+        fn index(&self) -> std::path::PathBuf {
+            self.dir.path().join(".jabar/index")
+        }
+
+        /// Writes a shard declaring the class at `line`.
+        fn shard(&self, name: &str, line: i32) -> std::path::PathBuf {
+            let mut occurrence = scip::types::Occurrence::new();
+            occurrence.symbol = CLASS.to_owned();
+            occurrence.range = vec![line, 6, 20];
+            occurrence.symbol_roles = scip::types::SymbolRole::Definition as i32;
+            let mut info = scip::types::SymbolInformation::new();
+            info.symbol = CLASS.to_owned();
+            info.display_name = "PaymentService".to_owned();
+            info.kind = scip::types::symbol_information::Kind::Class.into();
+            let mut document = scip::types::Document::new();
+            document.language = "java".to_owned();
+            document.relative_path = SERVICE.to_owned();
+            document.occurrences.push(occurrence);
+            document.symbols.push(info);
+            let mut shard = scip::types::Index::new();
+            shard.documents.push(document);
+            let path = self.index().join(name);
+            std::fs::write(&path, shard.write_to_bytes().unwrap()).unwrap();
+            path
+        }
+
+        /// Writes the manifest beside `shard`, recording that the compiler read
+        /// `compiled_source`.
+        fn manifest(&self, shard: &Path, compiled_source: &str) {
+            let manifest = json!({
+                "schemaVersion": 1,
+                "shardIdentity": { "algorithm": "sha256", "digest": hex(&Sha256::digest(std::fs::read(shard).unwrap())) },
+                "target": "//pay:service",
+                "configurationId": "cfg",
+                "indexer": "scip-java",
+                "documents": [{
+                    "path": SERVICE,
+                    "algorithm": "sha256",
+                    "compilerInputDigest": sha(compiled_source),
+                    "origin": "compiler_action_input",
+                }],
+            });
+            let mut name = shard.as_os_str().to_owned();
+            name.push("-inputs.json");
+            std::fs::write(name, serde_json::to_vec(&manifest).unwrap()).unwrap();
+        }
+
+        fn start(&self) -> Harness {
+            let mut harness = Harness::start(Some(self.root().as_str()), default_client());
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while harness.status()["indexLoaded"] != true {
+                assert!(Instant::now() < deadline, "index did not load");
+                thread::sleep(Duration::from_millis(10));
+            }
+            harness
+        }
+
+        fn query(&self, harness: &mut Harness, line: u32, extra: Value) -> Value {
+            let mut params = json!({
+                "operation": "definition",
+                "textDocument": { "uri": self.root().join(SERVICE).unwrap() },
+                "position": { "line": line, "character": 8 },
+            });
+            for (key, value) in extra.as_object().unwrap() {
+                params[key] = value.clone();
+            }
+            let id = harness.send_request("jabar/query", params);
+            harness.expect_ok(id)
+        }
+    }
+
+    /// Bytes unchanged in length and mtime, so metadata cannot show the edit.
+    fn rewrite_preserving_metadata(path: &Path, text: &str) {
+        let before = std::fs::metadata(path).unwrap();
+        assert_eq!(before.len() as usize, text.len());
+        let file = std::fs::OpenOptions::new().write(true).open(path).unwrap();
+        std::io::Write::write_all(&mut &file, text.as_bytes()).unwrap();
+        file.set_modified(before.modified().unwrap()).unwrap();
+    }
+
+    fn set_mtime(path: &Path, offset_secs: i64) {
+        let now = std::time::SystemTime::now();
+        let time = if offset_secs >= 0 {
+            now + Duration::from_secs(offset_secs as u64)
+        } else {
+            now - Duration::from_secs((-offset_secs) as u64)
+        };
+        std::fs::OpenOptions::new().write(true).open(path).unwrap().set_modified(time).unwrap();
+    }
+
+    fn assert_unverified(answer: &Value) {
+        assert_ne!(answer["freshness"], "current", "{answer}");
+        assert_eq!(answer["provenance"]["compilerInputVerified"], false, "{answer}");
+    }
+
+    fn assert_strict_fails(answer: &Value) {
+        assert_eq!(answer["status"], "requirements_unsatisfied", "{answer}");
+        assert_eq!(answer["results"], json!([]));
+    }
+
+    #[test]
+    fn a_edit_before_first_observation_with_no_fingerprint_is_not_presented_as_verified() {
+        let fixture = Fixture::new(V1);
+        let shard = fixture.shard("pay.scip", 0);
+        // The compiler read V1. The file is edited afterwards, and only then
+        // does the server make its first observation of it.
+        std::fs::write(fixture.dir.path().join(SERVICE), V2).unwrap();
+        set_mtime(&shard, -60);
+        let mut harness = fixture.start();
+        let answer = fixture.query(&mut harness, 0, json!({}));
+        assert_unverified(&answer);
+        // The observation matches the edited file, so it cannot call the
+        // coordinate stale; it must say it cannot vouch for it either.
+        assert_ne!(answer["status"], "stale", "{answer}");
+        assert!(
+            answer["warnings"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|w| { w.as_str().unwrap().contains("unverified") }),
+            "{answer}"
+        );
+        for flag in ["requireFresh", "requireCompiler"] {
+            assert_strict_fails(&fixture.query(&mut harness, 0, json!({ flag: true })));
+        }
+        harness.shutdown();
+    }
+
+    #[test]
+    fn a_edit_before_first_observation_is_detected_and_suppressed_where_the_compiler_recorded_its_input()
+     {
+        let fixture = Fixture::new(V1);
+        let shard = fixture.shard("pay.scip", 0);
+        fixture.manifest(&shard, V1);
+        std::fs::write(fixture.dir.path().join(SERVICE), V2).unwrap();
+        let mut harness = fixture.start();
+        let answer = fixture.query(&mut harness, 0, json!({}));
+        assert_eq!(answer["status"], "stale", "{answer}");
+        assert_eq!(answer["freshness"], "stale", "{answer}");
+        assert_eq!(answer["results"], json!([]));
+        assert!(
+            answer["warnings"].as_array().unwrap().iter().any(|w| w
+                .as_str()
+                .unwrap()
+                .contains("Source content differs from the compiler input")),
+            "{answer}"
+        );
+        let status = harness.status();
+        assert_eq!(status["compilerInputManifests"], json!({"accepted": 1, "rejected": 0}));
+        for flag in ["requireFresh", "requireCompiler"] {
+            let strict = fixture.query(&mut harness, 0, json!({ flag: true }));
+            assert_ne!(strict["status"], "resolved", "{strict}");
+            assert_eq!(strict["results"], json!([]));
+        }
+        harness.shutdown();
+    }
+
+    #[test]
+    fn matching_compiler_input_is_verified_and_satisfies_strict_queries() {
+        let fixture = Fixture::new(V1);
+        let shard = fixture.shard("pay.scip", 0);
+        fixture.manifest(&shard, V1);
+        let mut harness = fixture.start();
+        let answer = fixture.query(
+            &mut harness,
+            0,
+            json!({ "requireFresh": true, "requireCompiler": true }),
+        );
+        assert_eq!(answer["status"], "resolved", "{answer}");
+        assert_eq!(answer["freshness"], "current", "{answer}");
+        assert_eq!(answer["provenance"]["compilerInputVerified"], true);
+        assert_eq!(answer["provenance"]["files"]["compilerInputVerified"], 1);
+        assert_eq!(answer["results"].as_array().unwrap().len(), 1);
+        harness.shutdown();
+    }
+
+    #[test]
+    fn b_an_edit_after_observation_is_suppressed() {
+        let fixture = Fixture::new(V1);
+        fixture.shard("pay.scip", 0);
+        let mut harness = fixture.start();
+        let before = fixture.query(&mut harness, 0, json!({}));
+        assert_eq!(before["status"], "resolved", "{before}");
+        std::fs::write(fixture.dir.path().join(SERVICE), V2).unwrap();
+        let after = fixture.query(&mut harness, 0, json!({}));
+        assert_eq!(after["status"], "stale", "{after}");
+        assert_eq!(after["results"], json!([]));
+        harness.shutdown();
+    }
+
+    #[test]
+    fn c_the_observation_survives_a_restart_after_an_edit() {
+        let fixture = Fixture::new(V1);
+        fixture.shard("pay.scip", 0);
+        let mut first = fixture.start();
+        assert_eq!(fixture.query(&mut first, 0, json!({}))["status"], "resolved");
+        first.shutdown();
+        std::fs::write(fixture.dir.path().join(SERVICE), V2).unwrap();
+        let mut second = fixture.start();
+        let answer = fixture.query(&mut second, 0, json!({}));
+        assert_eq!(answer["status"], "stale", "{answer}");
+        assert_eq!(answer["results"], json!([]));
+        second.shutdown();
+    }
+
+    #[test]
+    fn d_the_manifest_matches_what_was_compiled_not_what_the_workspace_became() {
+        // The compiler read V2 (the edit landed before the action ran), and the
+        // workspace holds V2: verified, even though a first observation of V2
+        // would be indistinguishable from an unedited file.
+        let fixture = Fixture::new(V2);
+        let shard = fixture.shard("pay.scip", 2);
+        fixture.manifest(&shard, V2);
+        let mut harness = fixture.start();
+        let answer = fixture.query(&mut harness, 2, json!({}));
+        assert_eq!(answer["status"], "resolved", "{answer}");
+        assert_eq!(answer["provenance"]["compilerInputVerified"], true, "{answer}");
+        harness.shutdown();
+
+        // The compiler read V1 while the workspace moved on to V2 mid-index:
+        // the manifest, not the observation, identifies the change.
+        let fixture = Fixture::new(V1);
+        let shard = fixture.shard("pay.scip", 0);
+        fixture.manifest(&shard, V1);
+        std::fs::write(fixture.dir.path().join(SERVICE), V2).unwrap();
+        let mut harness = fixture.start();
+        let answer = fixture.query(&mut harness, 0, json!({}));
+        assert_eq!(answer["status"], "stale", "{answer}");
+        harness.shutdown();
+    }
+
+    #[test]
+    fn e_regenerating_the_shard_restores_verified_freshness_at_the_new_coordinates() {
+        let fixture = Fixture::new(V1);
+        let shard = fixture.shard("pay.scip", 0);
+        fixture.manifest(&shard, V1);
+        std::fs::write(fixture.dir.path().join(SERVICE), V2).unwrap();
+        let mut harness = fixture.start();
+        assert_eq!(fixture.query(&mut harness, 0, json!({}))["status"], "stale");
+        // Re-index against V2: new coordinates, new shard bytes, new manifest.
+        let shard = fixture.shard("pay.scip", 2);
+        fixture.manifest(&shard, V2);
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            let answer = fixture.query(&mut harness, 2, json!({}));
+            if answer["status"] == "resolved" && answer["freshness"] == "current" {
+                assert_eq!(answer["provenance"]["compilerInputVerified"], true, "{answer}");
+                break;
+            }
+            assert!(Instant::now() < deadline, "freshness was not restored: {answer}");
+            thread::sleep(Duration::from_millis(50));
+        }
+        harness.shutdown();
+    }
+
+    #[test]
+    fn g_a_shard_without_a_manifest_is_usable_but_explicitly_unverified() {
+        let fixture = Fixture::new(V1);
+        fixture.shard("external.scip", 0);
+        let mut harness = fixture.start();
+        let answer = fixture.query(&mut harness, 0, json!({}));
+        assert_eq!(answer["status"], "resolved", "{answer}");
+        assert_eq!(answer["results"].as_array().unwrap().len(), 1);
+        assert_unverified(&answer);
+        assert!(
+            answer["warnings"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|w| { w.as_str().unwrap().contains("provenance is unverified") }),
+            "{answer}"
+        );
+        assert_strict_fails(&fixture.query(&mut harness, 0, json!({ "requireCompiler": true })));
+        harness.shutdown();
+    }
+
+    #[test]
+    fn h_shards_that_disagree_about_a_file_are_a_conflict_and_never_current() {
+        let fixture = Fixture::new(V1);
+        let first = fixture.shard("a.scip", 0);
+        let second = fixture.shard("b.scip", 0);
+        fixture.manifest(&first, V1);
+        fixture.manifest(&second, V2);
+        let mut harness = fixture.start();
+        let answer = fixture.query(&mut harness, 0, json!({}));
+        assert_unverified(&answer);
+        assert_ne!(answer["freshness"], "current");
+        assert_strict_fails(&fixture.query(
+            &mut harness,
+            0,
+            json!({ "requireFresh": true, "requireCompiler": true }),
+        ));
+        harness.shutdown();
+    }
+
+    #[test]
+    fn f_a_content_change_that_preserves_size_and_mtime_is_detected() {
+        // One byte differs, the length and mtime do not.
+        let a = "class PaymentService {\n}\n";
+        let b = "class PaymentServicf {\n}\n";
+        let fixture = Fixture::new(a);
+        let shard = fixture.shard("pay.scip", 0);
+        fixture.manifest(&shard, a);
+        let mut harness = fixture.start();
+        assert_eq!(fixture.query(&mut harness, 0, json!({}))["status"], "resolved");
+        rewrite_preserving_metadata(&fixture.dir.path().join(SERVICE), b);
+        let answer = fixture.query(&mut harness, 0, json!({}));
+        assert_eq!(answer["status"], "stale", "{answer}");
+        harness.shutdown();
+    }
+}

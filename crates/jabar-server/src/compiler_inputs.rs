@@ -217,10 +217,10 @@ impl Collected {
 
 /// Reads every sidecar beside the given shards. Order does not matter: a
 /// conflict between two shards is reported the same whichever is read first.
-pub fn collect(shards: &[ShardMetadata]) -> Collected {
+pub fn collect(dir: &Path, shards: &[ShardMetadata]) -> Collected {
     let mut collected = Collected::default();
     for shard in shards {
-        match read_for_shard(&shard.path) {
+        match read_for_shard(&dir.join(&shard.path)) {
             Ok(Some(inputs)) => collected.merge(inputs),
             Ok(None) => {}
             Err(reason) => collected.rejected.push((shard.path.clone(), reason)),
@@ -287,7 +287,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let shard = shard_in(dir.path(), "a.scip", "shard-a");
         assert_eq!(read_for_shard(&shard.path), Ok(None));
-        assert!(collect(&[shard]).inputs.is_empty());
+        assert!(collect(Path::new(""), &[shard]).inputs.is_empty());
     }
 
     #[test]
@@ -298,7 +298,7 @@ mod tests {
         // The shard is rebuilt (different bytes) but the old sidecar is left.
         std::fs::write(&shard.path, "shard-a-rebuilt").unwrap();
         assert_eq!(read_for_shard(&shard.path), Err(Rejection::ShardMismatch));
-        let collected = collect(&[shard]);
+        let collected = collect(Path::new(""), &[shard]);
         assert!(collected.inputs.is_empty());
         assert_eq!(collected.rejected.len(), 1);
     }
@@ -381,7 +381,7 @@ mod tests {
         for order in [[0, 1, 2], [2, 1, 0], [1, 2, 0]] {
             let shards = [a.clone(), b.clone(), c.clone()];
             let ordered: Vec<_> = order.iter().map(|&i| shards[i].clone()).collect();
-            let collected = collect(&ordered);
+            let collected = collect(Path::new(""), &ordered);
             assert_eq!(collected.accepted, 3);
             assert_eq!(collected.inputs["src/A.java"], CompilerInput::Conflict);
             // Agreement between shards is not a conflict.

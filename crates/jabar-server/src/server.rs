@@ -233,9 +233,19 @@ struct RefreshResult {
 
 enum RefreshWork {
     Sqlite(Box<index_cache::DefinitionHit>),
-    Unchanged { provenance: Option<CacheKey> },
-    Loaded { index: Box<SymbolIndex>, shards: Vec<ShardMetadata>, provenance: Option<CacheKey> },
-    Empty { shards: Vec<ShardMetadata>, provenance: Option<CacheKey> },
+    Unchanged {
+        provenance: Option<CacheKey>,
+    },
+    Loaded {
+        index: Box<SymbolIndex>,
+        shards: Vec<ShardMetadata>,
+        dir: PathBuf,
+        provenance: Option<CacheKey>,
+    },
+    Empty {
+        shards: Vec<ShardMetadata>,
+        provenance: Option<CacheKey>,
+    },
 }
 
 struct ExplicitLoadResult {
@@ -868,11 +878,12 @@ impl Server {
                 let snapshot = match &outcome {
                     StartupOutcome::Sqlite { hit, .. } => {
                         hit.index.document_paths().map_err(anyhow::Error::from).and_then(|paths| {
-                            Observations::load(root, &hit.shards, paths.into_iter())
+                            Observations::load(root, &hit.dir, &hit.shards, paths.into_iter())
                         })
                     }
                     StartupOutcome::Loaded { discovered, .. } => Observations::load(
                         root,
+                        Path::new(discovered.dir.as_str()),
                         &discovered.shards,
                         discovered.index.document_paths().map(str::to_owned),
                     ),
@@ -1368,7 +1379,12 @@ impl Server {
             if index.is_empty() {
                 return Err(std::io::Error::other("no usable SCIP shards after reload"));
             }
-            Ok(RefreshWork::Loaded { index: Box::new(index), shards: loaded.shards, provenance })
+            Ok(RefreshWork::Loaded {
+                index: Box::new(index),
+                shards: loaded.shards,
+                dir: dir.clone(),
+                provenance,
+            })
         });
     }
 
@@ -1404,13 +1420,16 @@ impl Server {
                 match &result {
                     Ok(RefreshWork::Sqlite(hit)) => {
                         hit.index.document_paths().ok().and_then(|paths| {
-                            Observations::load(root, &hit.shards, paths.into_iter()).ok()
+                            Observations::load(root, &hit.dir, &hit.shards, paths.into_iter()).ok()
                         })
                     }
-                    Ok(RefreshWork::Loaded { index, shards, .. }) => {
-                        Observations::load(root, shards, index.document_paths().map(str::to_owned))
-                            .ok()
-                    }
+                    Ok(RefreshWork::Loaded { index, shards, dir, .. }) => Observations::load(
+                        root,
+                        dir,
+                        shards,
+                        index.document_paths().map(str::to_owned),
+                    )
+                    .ok(),
                     Ok(RefreshWork::Empty { .. }) => Some(Observations::default()),
                     _ => None,
                 }
@@ -1461,7 +1480,7 @@ impl Server {
                         true,
                     );
                 }
-                Ok(RefreshWork::Loaded { index, shards, provenance }) => {
+                Ok(RefreshWork::Loaded { index, shards, provenance, .. }) => {
                     let swap_timer = crate::bench::start();
                     let definitions = index.definition_count();
                     let shard_count = index.shard_count();
@@ -2218,6 +2237,7 @@ impl Server {
                 .and_then(|root| {
                     Observations::load(
                         Path::new(root.as_str()),
+                        disk_path,
                         &loaded.shards,
                         loaded.index.document_paths().map(str::to_owned),
                     )
@@ -3853,6 +3873,7 @@ mod startup_cache_tests {
             observations: None,
             revision: 0,
             result: Ok(RefreshWork::Loaded {
+                dir: PathBuf::new(),
                 index: Box::new(test_index()),
                 shards: vec![ShardMetadata { path: "foo.scip".into(), len: 1, modified_ns: 1 }],
                 provenance: None,

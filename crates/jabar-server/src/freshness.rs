@@ -207,6 +207,7 @@ impl Observations {
 
     pub fn load(
         root: &Path,
+        shard_dir: &Path,
         shards: &[ShardMetadata],
         paths: impl Iterator<Item = String>,
     ) -> Result<Self> {
@@ -242,7 +243,7 @@ impl Observations {
                 hashes.insert(path, hash);
             }
         }
-        let (compiler, manifests) = compiler_inputs_for(&tx, &generation, shards)?;
+        let (compiler, manifests) = compiler_inputs_for(&tx, &generation, shard_dir, shards)?;
         tx.commit()?;
         Ok(Self {
             generation: hex(&generation),
@@ -404,6 +405,7 @@ impl Observations {
 fn compiler_inputs_for(
     tx: &rusqlite::Transaction<'_>,
     generation: &[u8; 32],
+    shard_dir: &Path,
     shards: &[ShardMetadata],
 ) -> Result<(HashMap<String, CompilerInput>, (usize, usize))> {
     let scanned: Option<(usize, usize)> = tx
@@ -428,7 +430,7 @@ fn compiler_inputs_for(
         }
         return Ok((inputs, counts));
     }
-    let collected = crate::compiler_inputs::collect(shards);
+    let collected = crate::compiler_inputs::collect(shard_dir, shards);
     for (shard, reason) in &collected.rejected {
         tracing::warn!(shard = %shard.display(), %reason, "ignoring compiler input manifest");
     }
@@ -481,7 +483,7 @@ mod tests {
     const PATH: &str = "src/PaymentService.java";
 
     fn observed(dir: &Path, modified_ns: u64) -> Observations {
-        Observations::load(dir, &shards(modified_ns), [PATH.to_owned()].into_iter()).unwrap()
+        Observations::load(dir, dir, &shards(modified_ns), [PATH.to_owned()].into_iter()).unwrap()
     }
 
     #[test]
