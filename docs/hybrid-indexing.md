@@ -57,13 +57,15 @@ for schema version 1. The LSP equivalent is `jabar/query` with an
 
 | Field | Meaning |
 | --- | --- |
-| `status` | `resolved`, `no_match`, `unresolved`, `stale`, `file_not_indexed`, `index_loading`, `index_unavailable` or `unsupported`. |
+| `status` | `resolved`, `ambiguous`, `no_match`, `unresolved`, `stale`, `file_not_indexed`, `index_loading`, `index_unavailable` or `unsupported`. |
 | `backends`, `resolution` | Compiler evidence, native semantic analysis or syntactic declarations. Mixed declaration queries also identify the backend on each result. |
 | `freshness` | Evidence about the source contents. A verified shard list can still have unknown source freshness. |
 | `coverage` | Scope and completeness. A partial or unknown scope cannot establish repository-wide absence. |
 | `generation` | Opaque identifier for the daemon's query state. |
 | `total`, `returned` | Known matching population and page length. An unresolved symbol can have a null total. |
 | `truncated`, `nextCursor` | Whether another page is available and the token to request it. |
+| `candidates` | Present with `ambiguous`: every symbol declared at the requested range. No symbol is guessed. |
+| `provenance` | `compilerInputVerified`, `observationAvailable`, `changedSinceObservation`, and per-file counts. |
 | `staleResultsSuppressed` | Excluded compiler references from changed files. |
 | `warnings`, `results` | Limitations and the navigation results. |
 
@@ -80,8 +82,63 @@ jabar references src/Service.java 42 15 --all --require-fresh --require-complete
 
 Strict flags also include `--require-semantic`. The CLI returns exit code 2
 and a structured failure when a requirement cannot be established or a cursor
-expires. Externally supplied SCIP has unknown source provenance. Strict
-compiler freshness and complete target coverage therefore fail closed.
+expires.
+
+`--require-compiler` additionally requires `provenance.compilerInputVerified`.
+A shard is verified only when the compiler recorded the digest of each source
+file it consumed and that digest equals the current file. Metadata equality is
+never treated as verification.
+
+### Compiler input manifests and source provenance
+
+The Bazel aspect writes `<shard>-inputs.json` beside each shard. Schema
+version 1 records the shard SHA-256, the target, and for every Java source
+the `compilerInputDigest` (SHA-256) with origin `compiler_action_input`. Jabar
+accepts a manifest only when the shard digest matches the adjacent shard bytes.
+It rejects the whole manifest for a bad schema, algorithm, digest, origin or
+unsafe path. Shards that disagree about a file are a conflict and the file is
+never reported current. Manifests are scanned once per shard generation and
+sidecar state (presence, length, modification time), so a manifest that lands
+after its shard is picked up on the next load. The result is stored in
+`observations-v1.sqlite`. `/jabar/status` reports
+`compilerInputManifests.accepted` and `.rejected`.
+
+The aspect hashes the sources inside the indexing action, before and after
+scip-java runs, and omits any file whose two digests differ. A file saved while
+the indexer ran therefore has no compiler digest and is unverified. A change
+that reverts inside the window cannot be detected. A manifest is also bound to
+the shard the server loaded: if the shard's length or modification time no
+longer matches what was loaded (a rebuild after load), the manifest is rejected
+rather than vouching for occurrences from the older shard.
+
+An answer that returns nothing counts as verified only when every shard of the
+loaded index has an accepted manifest. Under `requireCompiler` that proves
+only that every shard has a manifest, not that the workspace is unedited;
+`requireFresh` still fails closed for such an answer. A positional query with
+no symbol under the cursor is unresolved and fails `requireCompiler` by
+design. The manifest binding uses the shard's length and modification time as
+loaded; no shard digest is taken at load, so a rewrite that preserves both is a
+residual risk. Hover also checks the file the
+signature and documentation came from, not only the cursor's file.
+
+Per file, provenance is one of: compiler input verified, compiler input
+mismatch, changed since observation, unchanged since observation, unknown,
+missing or checking. Mismatch, changed and missing are known stale and are
+suppressed (`status: stale`, `staleResultsSuppressed`). Unknown is never
+promoted. Shards without a manifest remain usable best-effort. They are
+labelled unverified and strict compiler freshness fails. Without a compiler
+digest, a source newer than its shard is reported unknown because the first
+observation may already include the edit. One digest is computed per file per
+request and never reused across requests.
+
+### Same-range symbols
+
+A Java class and its implicit constructor share a source range. A cursor on
+the class name resolves to the class. A class with an explicit constructor
+resolves the constructor only at the constructor's own range. Unrelated
+symbols that collide are reported as `ambiguous` with `candidates`, and the
+result never depends on shard order. Standard LSP `definition` returns every
+candidate declaration; hover, references and call hierarchy return nothing.
 
 ## Source discovery and invalidation
 

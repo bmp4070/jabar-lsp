@@ -144,8 +144,14 @@ impl Daemon {
             if state.waits_for_startup(&request) {
                 return Err(wait());
             }
-            let mut query =
-                QueryContext { state: &state, session: &session, overlay, epoch, revision: 0 };
+            let mut query = QueryContext {
+                provenance: state.observations.request(),
+                state: &state,
+                session: &session,
+                overlay,
+                epoch,
+                revision: 0,
+            };
             let result = query.dispatch(request);
             if result.as_ref().is_err_and(|err| err.sqlite_failed)
                 && let Some(hit) = &state.sqlite

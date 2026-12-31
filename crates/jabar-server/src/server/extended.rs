@@ -122,6 +122,19 @@ fn parse_cursor(keys: &RandomState, key: u64, token: &str) -> Option<usize> {
     (cursor(keys, key, offset) == token).then_some(offset)
 }
 
+fn kind_label(kind: symbol_index::SymbolKind) -> &'static str {
+    use symbol_index::SymbolKind as K;
+    match kind {
+        K::Class => "class",
+        K::Interface => "interface",
+        K::Enum => "enum",
+        K::Method => "method",
+        K::Constructor => "constructor",
+        K::Field => "field",
+        K::Other => "other",
+    }
+}
+
 fn expired() -> Value {
     json!({"status":"cursor_expired","retryable":true,"message":"The query or index changed. Restart without a cursor."})
 }
@@ -255,6 +268,7 @@ impl QueryContext<'_> {
                 QueryStatus::Resolved
             };
         }
+        self.record_provenance(&mut answer);
         answer.enforce(options.requirements);
         Ok(serde_json::to_value(answer)?)
     }
@@ -274,6 +288,9 @@ impl QueryContext<'_> {
             };
             return Ok(());
         }
+        if self.report_ambiguity(op, &params, answer)? {
+            return Ok(());
+        }
         if let Some(operation) = op.semantic()
             && self.try_semantic(operation, &params, page, answer)?
         {
@@ -290,16 +307,120 @@ impl QueryContext<'_> {
         } else {
             self.compiler_query(op, params, page, answer)?;
         }
-        if answer.backends.contains(&BackendKind::Scip) {
+        if answer.backends.contains(&BackendKind::Scip)
+            && self.state.coverage.as_ref().is_some_and(|c| c.state == "partial")
+        {
+            answer.coverage.state = CoverageState::Partial;
+            answer.warnings.push("The last recorded Bazel build was partial".into());
+        }
+        Ok(())
+    }
+
+    /// Answers `ambiguous` when several symbols occupy the requested range.
+    ///
+    /// Positional queries otherwise return an empty answer for such a position,
+    /// which reads as "no match". Only compiler-indexed symbols can compete
+    /// like this, so nothing is probed without one.
+    fn report_ambiguity(
+        &self,
+        op: Operation,
+        params: &Value,
+        answer: &mut QueryResult,
+    ) -> Result<bool, RequestError> {
+        let positional = matches!(
+            op,
+            Operation::Definition
+                | Operation::Hover
+                | Operation::Implementation
+                | Operation::References
+                | Operation::Callers
+                | Operation::Callees
+        );
+        if !positional || params.get("position").is_none() || !self.state.has_compiler() {
+            return Ok(false);
+        }
+        let Ok(doc) =
+            serde_json::from_value::<lsp_types::TextDocumentPositionParams>(params.clone())
+        else {
+            return Ok(false);
+        };
+        let Some((root, relative)) = self.resolve_query(&doc.text_document.uri) else {
+            return Ok(false);
+        };
+        // A changed file is reported by the ordinary path as stale; resolving
+        // its old coordinates here would only add a second, misleading answer.
+        if !self.current_location(&doc.text_document.uri) {
+            return Ok(false);
+        }
+        let position =
+            crate::line_index::LinePosition::new(doc.position.line, doc.position.character);
+        let read = file_reader(&self.session.documents, root);
+        let view = self.position_view(
+            &relative,
+            position,
+            &read,
+            symbol_index::disk::Query::Declarations,
+        )?;
+        let Some(found) = handlers::ambiguous_candidates(
+            &view,
+            &relative,
+            position,
+            self.session.encoding,
+            &read,
+        ) else {
+            return Ok(false);
+        };
+        answer.status = QueryStatus::Ambiguous;
+        answer.backends.push(BackendKind::Scip);
+        answer.resolution = ResolutionKind::CompilerIndexed;
+        answer.candidates = found
+            .into_iter()
+            .map(|c| crate::analysis::Candidate { kind: kind_label(c.kind), name: c.name })
+            .collect();
+        answer.warnings.push("Multiple symbols occupy the requested source range".into());
+        Ok(true)
+    }
+
+    /// Reports the source provenance this request established and lets only
+    /// compiler-verified evidence raise freshness.
+    fn record_provenance(&self, answer: &mut QueryResult) {
+        let summary = self.provenance.request_summary();
+        let compiler = answer.resolution == ResolutionKind::CompilerIndexed;
+        // Nothing consulted is vacuously verified only when nothing was
+        // returned AND every shard that could have held a match has an
+        // accepted manifest; otherwise "nothing found" may itself be the part
+        // the compiler never vouched for. A non-empty answer must name the
+        // files it relies on.
+        let report =
+            summary.report(answer.results.is_empty() && self.state.observations.fully_manifested());
+        if compiler
+            && report.compiler_input_verified
+            && summary.total() > 0
+            && answer.freshness == Freshness::Unknown
+        {
+            answer.freshness = Freshness::Current;
+        }
+        if summary.compiler_input_mismatch > 0 {
+            answer.warnings.push("Source content differs from the compiler input".into());
+        }
+        if summary.any_known_stale() {
+            answer.warnings.push(
+                "Some source files changed since the compiler indexed them; results from them are not current".into(),
+            );
+        }
+        if answer.backends.contains(&BackendKind::Scip) && !report.compiler_input_verified {
             answer
                 .warnings
                 .push("Compiler target coverage and source provenance are unverified".into());
-            if self.state.coverage.as_ref().is_some_and(|c| c.state == "partial") {
-                answer.coverage.state = CoverageState::Partial;
-                answer.warnings.push("The last recorded Bazel build was partial".into());
-            }
         }
-        Ok(())
+        if compiler && !report.compiler_input_verified && !summary.any_known_stale() {
+            answer.warnings.push(
+                "Compiler input provenance is unverified; the index may not describe the current source".into(),
+            );
+        }
+        if compiler || summary.total() > 0 {
+            answer.provenance = Some(report);
+        }
     }
 
     fn declarations(
@@ -565,7 +686,7 @@ impl QueryContext<'_> {
             s.files().iter().any(|file| {
                 let path = file.path().to_string_lossy();
                 !self.state.observations.contains(&path)
-                    || self.state.observations.stale(Path::new(root.as_str()), &path)
+                    || self.provenance.stale_unrecorded(Path::new(root.as_str()), &path)
             })
         })
     }

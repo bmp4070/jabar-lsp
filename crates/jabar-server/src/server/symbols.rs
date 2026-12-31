@@ -100,7 +100,7 @@ impl QueryContext<'_> {
                     return accepted;
                 }
                 let accepted = (!self.state.observations.contains(path)
-                    || self.state.observations.stale(root, path))
+                    || self.provenance.stale(root, path))
                     && source.matches_disk(db, root, path);
                 checked.insert(path.to_owned(), accepted);
                 accepted
@@ -124,7 +124,7 @@ impl QueryContext<'_> {
         let mut checked = FxHashSet::default();
         let mut verify = |path: &str| {
             if checked.insert(path.to_owned())
-                && self.state.observations.stale(Path::new(root.as_str()), path)
+                && self.provenance.stale(Path::new(root.as_str()), path)
             {
                 stale.insert(path.to_owned());
             }

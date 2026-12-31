@@ -6,6 +6,7 @@
 pub mod analysis;
 pub mod bench;
 pub mod capabilities;
+mod compiler_inputs;
 pub mod config;
 pub mod documents;
 mod freshness;

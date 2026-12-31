@@ -179,7 +179,10 @@ impl Segments {
         Self::build_with_target(path, dir, shards, previous, TARGET_BYTES, current)
     }
 
-    fn build_with_target(
+    /// [`Self::build`] with an explicit segment size. Exposed so tests can force
+    /// several segments from a handful of small shards.
+    #[doc(hidden)]
+    pub fn build_with_target(
         path: &Path,
         dir: &Path,
         shards: &[ShardMetadata],
@@ -370,7 +373,11 @@ mod tests {
         let (mut layout, mut pieces, _) =
             Segments::build_with_target(&path, &dir, &shards, None, 1, || true).unwrap();
         let original = layout.open(&path).unwrap();
-        assert_eq!(original.symbol_at("B.java", 0, 2).unwrap().as_deref(), Some("first"));
+        // Three symbols share this range; the declaration wins, not whichever
+        // was interned first.
+        let resolved = original.resolve_at("B.java", 0, 2).unwrap();
+        assert_eq!(resolved.selected.as_deref(), Some("Foo#"));
+        assert_eq!(resolved.candidates, ["Foo#", "first", "second"]);
         for step in 0..3 {
             match step {
                 0 => write(&dir, "a.scip", "A.java", &["replacement"]),
@@ -395,10 +402,11 @@ mod tests {
             assert_eq!(db.definition_count(), expected.definition_count());
             assert_eq!(db.search("foo", 1, &[]).unwrap().1, expected.search("foo").len());
             for file in ["A.java", "B.java", "C.java"] {
-                assert_eq!(
-                    db.symbol_at(file, 0, 2).unwrap().as_deref(),
-                    expected.symbol_at(file, 0, 2)
-                );
+                let (disk, memory) =
+                    (db.resolve_at(file, 0, 2).unwrap(), expected.resolve_at(file, 0, 2));
+                assert_eq!(disk.selected.as_deref(), memory.selected);
+                assert_eq!(disk.reason, memory.reason);
+                assert_eq!(disk.candidates, memory.candidates);
             }
             for symbol in ["first", "second", "replacement", "Foo#"] {
                 let mut view = SymbolIndex::default();
@@ -415,7 +423,7 @@ mod tests {
             (path, layout, shards, pieces) = (next, s, new, p);
         }
         assert_eq!(original.definition_count(), 2);
-        assert_eq!(original.symbol_at("B.java", 0, 2).unwrap().as_deref(), Some("first"));
+        assert_eq!(original.resolve_at("B.java", 0, 2).unwrap().selected.as_deref(), Some("Foo#"));
     }
 
     #[test]

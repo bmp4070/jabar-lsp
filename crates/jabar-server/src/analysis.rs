@@ -48,6 +48,16 @@ pub enum QueryStatus {
     Stale,
     Unsupported,
     RequirementsUnsatisfied,
+    /// Several symbols occupy the requested source range and nothing in the
+    /// index tells them apart. No symbol is selected; see `candidates`.
+    Ambiguous,
+}
+
+/// One symbol that could be meant at an ambiguous position.
+#[derive(Serialize)]
+pub struct Candidate {
+    pub kind: &'static str,
+    pub name: String,
 }
 
 #[derive(Serialize)]
@@ -76,6 +86,12 @@ pub struct QueryResult {
     pub next_cursor: Option<String>,
     pub warnings: Vec<String>,
     pub stale_results_suppressed: usize,
+    /// Present only for `status: "ambiguous"`.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub candidates: Vec<Candidate>,
+    /// What was established about the source files this answer consulted.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub provenance: Option<crate::freshness::ProvenanceReport>,
     pub results: Vec<Value>,
 }
 
@@ -110,6 +126,8 @@ impl QueryResult {
             next_cursor: None,
             warnings: vec![],
             stale_results_suppressed: 0,
+            candidates: vec![],
+            provenance: None,
             results: vec![],
         }
     }
@@ -138,6 +156,15 @@ impl QueryResult {
                 requirements.require_compiler && self.resolution != ResolutionKind::CompilerIndexed,
                 "compiler evidence is unavailable",
             ),
+            // A compiler-indexed answer is only compiler-grade if the index
+            // was built from the bytes now on disk. An unverified or changed
+            // source fails closed, whatever the shard says.
+            (
+                requirements.require_compiler
+                    && self.resolution == ResolutionKind::CompilerIndexed
+                    && !self.provenance.as_ref().is_some_and(|p| p.compiler_input_verified),
+                "compiler input provenance is unverified",
+            ),
         ] {
             if missing {
                 self.warnings.push(message.into());
@@ -146,6 +173,7 @@ impl QueryResult {
         }
         if self.status == QueryStatus::RequirementsUnsatisfied {
             self.results.clear();
+            self.candidates.clear();
             self.returned = 0;
             self.next_cursor = None;
             self.truncated = false;
@@ -156,6 +184,31 @@ impl QueryResult {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn unsatisfied_requirements_do_not_leak_ambiguous_candidates() {
+        let mut result = QueryResult::new("1".into());
+        result.status = QueryStatus::Ambiguous;
+        result.candidates.push(Candidate { kind: "field", name: "x".into() });
+        result.enforce(Requirements { require_fresh: true, ..Requirements::default() });
+        assert_eq!(result.status, QueryStatus::RequirementsUnsatisfied);
+        assert!(result.candidates.is_empty());
+        assert!(serde_json::to_value(&result).unwrap().get("candidates").is_none());
+    }
+
+    #[test]
+    fn ambiguity_serialises_candidates_and_no_symbol() {
+        let mut result = QueryResult::new("1".into());
+        result.status = QueryStatus::Ambiguous;
+        result.candidates.push(Candidate { kind: "field", name: "x".into() });
+        let json = serde_json::to_value(&result).unwrap();
+        assert_eq!(json["status"], "ambiguous");
+        assert!(json["symbol"].is_null());
+        assert_eq!(json["candidates"][0]["name"], "x");
+        // Other statuses do not grow the field.
+        let plain = serde_json::to_value(QueryResult::new("1".into())).unwrap();
+        assert!(plain.get("candidates").is_none());
+    }
+
     #[test]
     fn unknown_evidence_cannot_satisfy_strict_queries() {
         let mut result = QueryResult::new("1".into());

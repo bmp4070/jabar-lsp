@@ -225,9 +225,19 @@ struct RefreshResult {
 
 enum RefreshWork {
     Sqlite(Box<index_cache::DefinitionHit>),
-    Unchanged { provenance: Option<CacheKey> },
-    Loaded { index: Box<SymbolIndex>, shards: Vec<ShardMetadata>, provenance: Option<CacheKey> },
-    Empty { shards: Vec<ShardMetadata>, provenance: Option<CacheKey> },
+    Unchanged {
+        provenance: Option<CacheKey>,
+    },
+    Loaded {
+        index: Box<SymbolIndex>,
+        shards: Vec<ShardMetadata>,
+        dir: PathBuf,
+        provenance: Option<CacheKey>,
+    },
+    Empty {
+        shards: Vec<ShardMetadata>,
+        provenance: Option<CacheKey>,
+    },
 }
 
 struct ExplicitLoadResult {
@@ -726,6 +736,7 @@ impl Session {
 }
 
 struct QueryContext<'a> {
+    provenance: crate::freshness::RequestScope<'a>,
     state: &'a Workspace,
     session: &'a Session,
     overlay: &'a mut Overlay,
@@ -971,11 +982,12 @@ impl Server {
                 let snapshot = match &outcome {
                     StartupOutcome::Sqlite { hit, .. } => {
                         hit.index.document_paths().map_err(anyhow::Error::from).and_then(|paths| {
-                            Observations::load(root, &hit.shards, paths.into_iter())
+                            Observations::load(root, &hit.dir, &hit.shards, paths.into_iter())
                         })
                     }
                     StartupOutcome::Loaded { discovered, .. } => Observations::load(
                         root,
+                        Path::new(discovered.dir.as_str()),
                         &discovered.shards,
                         discovered.index.document_paths().map(str::to_owned),
                     ),
@@ -1103,7 +1115,11 @@ impl Server {
         let (retire_tx, retire_rx): (Sender<RetiredIndex>, Receiver<RetiredIndex>) =
             crossbeam_channel::unbounded();
         let server = Server {
-            state: Workspace { workspace_root, ..Default::default() },
+            state: Workspace {
+                workspace_root,
+                observations: Arc::new(Observations::pending()),
+                ..Default::default()
+            },
             session: Session::new(encoding),
             sender,
             vfs: Vfs::default(),
@@ -1461,7 +1477,12 @@ impl Server {
             if index.is_empty() {
                 return Err(std::io::Error::other("no usable SCIP shards after reload"));
             }
-            Ok(RefreshWork::Loaded { index: Box::new(index), shards: loaded.shards, provenance })
+            Ok(RefreshWork::Loaded {
+                index: Box::new(index),
+                shards: loaded.shards,
+                dir: dir.clone(),
+                provenance,
+            })
         });
     }
 
@@ -1497,13 +1518,16 @@ impl Server {
                 match &result {
                     Ok(RefreshWork::Sqlite(hit)) => {
                         hit.index.document_paths().ok().and_then(|paths| {
-                            Observations::load(root, &hit.shards, paths.into_iter()).ok()
+                            Observations::load(root, &hit.dir, &hit.shards, paths.into_iter()).ok()
                         })
                     }
-                    Ok(RefreshWork::Loaded { index, shards, .. }) => {
-                        Observations::load(root, shards, index.document_paths().map(str::to_owned))
-                            .ok()
-                    }
+                    Ok(RefreshWork::Loaded { index, shards, dir, .. }) => Observations::load(
+                        root,
+                        dir,
+                        shards,
+                        index.document_paths().map(str::to_owned),
+                    )
+                    .ok(),
                     Ok(RefreshWork::Empty { .. }) => Some(Observations::default()),
                     _ => None,
                 }
@@ -1554,7 +1578,7 @@ impl Server {
                         true,
                     );
                 }
-                Ok(RefreshWork::Loaded { index, shards, provenance }) => {
+                Ok(RefreshWork::Loaded { index, shards, provenance, .. }) => {
                     let swap_timer = crate::bench::start();
                     let definitions = index.definition_count();
                     let shard_count = index.shard_count();
@@ -1740,6 +1764,7 @@ impl Server {
 
     fn query(&mut self) -> QueryContext<'_> {
         QueryContext {
+            provenance: self.state.observations.request(),
             state: &self.state,
             session: &self.session,
             overlay: &mut self.overlay,
@@ -2050,6 +2075,7 @@ impl Server {
                 .and_then(|root| {
                     Observations::load(
                         Path::new(root.as_str()),
+                        disk_path,
                         &loaded.shards,
                         loaded.index.document_paths().map(str::to_owned),
                     )
@@ -2534,7 +2560,7 @@ impl QueryContext<'_> {
             |path| {
                 if checked.insert(path.to_owned())
                     && (self.session.stale_documents.contains(&VfsPath::Real(root.join(path)))
-                        || self.state.observations.stale(Path::new(root.as_str()), path))
+                        || self.provenance.stale(Path::new(root.as_str()), path))
                 {
                     stale.insert(path.to_owned());
                 }
@@ -2628,8 +2654,14 @@ impl QueryContext<'_> {
         )?;
         let index = &view;
 
-        match handlers::hover(index, &relative, position, self.session.encoding, &read) {
-            Some(hover) => {
+        match handlers::hover_with_source(index, &relative, position, self.session.encoding, &read)
+        {
+            Some((hover, defined_in)) => {
+                // The tooltip is the definition's signature and documentation,
+                // which live in that file, not necessarily the cursor's.
+                if defined_in != relative {
+                    self.require_current_document(&mut guard, &defined_in, root)?;
+                }
                 guard.finish(telemetry::Outcome::answered(1));
                 Ok(serde_json::to_value(hover)?)
             }
@@ -2719,7 +2751,7 @@ impl QueryContext<'_> {
             Some(self.overlay.parse(&relative, &doc.text))
         } else if self.state.direct_outline()
             || self.session.stale_documents.contains(&path)
-            || self.state.observations.stale(Path::new(root.as_str()), &relative)
+            || self.provenance.stale(Path::new(root.as_str()), &relative)
             || (self.state.source.is_some()
                 && (!self.state.observations.contains(&relative) || !self.state.has_compiler()))
         {
@@ -2771,7 +2803,7 @@ impl QueryContext<'_> {
     fn current_location(&self, uri: &lsp_types::Url) -> bool {
         self.resolve_query(uri).is_some_and(|(root, path)| {
             !self.session.stale_documents.contains(&VfsPath::Real(root.join(&path)))
-                && !self.state.observations.stale(Path::new(root.as_str()), &path)
+                && !self.provenance.stale(Path::new(root.as_str()), &path)
         })
     }
 
@@ -2782,19 +2814,23 @@ impl QueryContext<'_> {
         root: &AbsPathBuf,
     ) -> Result<(), RequestError> {
         let path = VfsPath::Real(root.join(relative));
-        if !self.session.stale_documents.contains(&path)
-            && !self.state.observations.stale(Path::new(root.as_str()), relative)
-        {
+        let provenance = self.provenance.evidence(Path::new(root.as_str()), relative).provenance;
+        if !self.session.stale_documents.contains(&path) && !provenance.known_stale() {
             return Ok(());
         }
 
         guard.mark_stale(true);
         guard.mark_failed(telemetry::Failure::IndexUnavailable);
+        // Say which kind of evidence condemned the file: a compiler mismatch is
+        // proof the index describes other bytes, not merely a later edit.
+        let cause = if provenance == crate::freshness::Provenance::CompilerInputMismatch {
+            "Source content differs from the compiler input"
+        } else {
+            "changed after the symbol index was built"
+        };
         Err(RequestError::new(
             ErrorCode::ContentModified,
-            format!(
-                "`{relative}` changed after the symbol index was built; rebuild the index before running a positional query"
-            ),
+            format!("`{relative}`: {cause}; rebuild the index before running a positional query"),
         ))
     }
 
@@ -2896,7 +2932,7 @@ impl QueryContext<'_> {
         }
         let read = file_reader(&self.session.documents, root);
         let mut include = |path: &str| {
-            !self.state.observations.stale(Path::new(root.as_str()), path)
+            !self.provenance.stale(Path::new(root.as_str()), path)
                 && !self.session.stale_documents.contains(&VfsPath::Real(root.join(path)))
         };
         let (value, total) = match direction {
@@ -3206,6 +3242,10 @@ impl Server {
             } else {
                 crate::analysis::Freshness::Stale
             },
+            compiler_input_manifests: {
+                let (accepted, rejected) = self.state.observations.manifests();
+                ManifestCounts { accepted, rejected }
+            },
             index_backend: if self.state.sqlite.is_some() {
                 "sqlite"
             } else if self.state.index.is_some() {
@@ -3276,6 +3316,13 @@ impl Drop for Server {
     }
 }
 
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ManifestCounts {
+    pub accepted: usize,
+    pub rejected: usize,
+}
+
 /// The payload of [`STATUS_REQUEST`].
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -3289,6 +3336,9 @@ pub struct Status {
     pub native: Option<crate::source::Progress>,
     pub semantic_engine: Option<&'static str>,
     pub source_freshness: crate::analysis::Freshness,
+    /// Compiler input manifests accepted and rejected for the loaded shards.
+    /// Without an accepted manifest no file can be compiler-verified.
+    pub compiler_input_manifests: ManifestCounts,
     pub index_backend: &'static str,
     /// Legacy availability flag for the verified SQLite generation.
     pub definition_index_loaded: bool,
@@ -3869,6 +3919,7 @@ mod startup_cache_tests {
             observations: None,
             revision: 0,
             result: Ok(RefreshWork::Loaded {
+                dir: PathBuf::new(),
                 index: Box::new(test_index()),
                 shards: vec![ShardMetadata { path: "foo.scip".into(), len: 1, modified_ns: 1 }],
                 provenance: None,

@@ -1,5 +1,7 @@
 # Derived from scip-code/scip-java at commit 0e47f47c4aebf47ce7f739eb51fa50938f3356d5.
-# Modified by Jabar in 2026 to index targets whose sources are entirely .srcjar files.
+# Modified by Jabar in 2026 to index targets whose sources are entirely .srcjar files
+# and to record the digests of the source files the compiler action was given
+# (see `<name>.scip-inputs.json` below).
 
 """
 Bazel aspect to run scip-java against a Java Bazel codebase.
@@ -40,6 +42,51 @@ To learn more about aspects: https://bazel.build/extending/aspects
 
 load("@rules_java//java/common:java_info.bzl", "JavaInfo")
 
+# BEGIN INDEX SCRIPT
+_INDEX_SCRIPT = r"""set -eu
+scip_java="$1"; targetroot="$2"; config="$3"; output="$4"; manifest="$5"
+list="$6"; target_json="$7"; configuration_json="$8"
+digest() {
+  if command -v sha256sum >/dev/null 2>&1; then sha256sum "$1" | cut -d' ' -f1
+  else shasum -a 256 "$1" | cut -d' ' -f1; fi
+}
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+# The sources are hashed here, inside the indexing action, before the compiler
+# starts and again after it finishes. A file whose two digests differ was saved
+# while the compiler could have been reading it, so nobody can say which bytes
+# the shard describes; it is left out and stays unverified.
+: > "$work/before"
+while IFS= read -r src; do
+  [ -n "$src" ] || continue
+  if d=$(digest "$src" 2>/dev/null); then printf '%s %s\n' "$d" "$src" >> "$work/before"; fi
+done < "$list"
+"$scip_java" index --no-cleanup --aggregate.allow-empty-index --targetroot "$PWD/$targetroot" --scip-config "$PWD/$config" --output "$PWD/$output"
+shard=$(digest "$output")
+{
+  printf '{"schemaVersion":1,"shardIdentity":{"algorithm":"sha256","digest":"%s"},"target":%s,"configurationId":%s,"indexer":"scip-java","documents":[' "$shard" "$target_json" "$configuration_json"
+  sep=''
+  while IFS= read -r line; do
+    want=${line%% *}
+    src=${line#* }
+    now=$(digest "$src" 2>/dev/null) || continue
+    [ "$now" = "$want" ] || continue
+    printf '%s{"path":"%s","algorithm":"sha256","compilerInputDigest":"%s","origin":"compiler_action_input"}' "$sep" "$src" "$want"
+    sep=','
+  done < "$work/before"
+  printf ']}\n'
+} > "$manifest"
+"""
+# END INDEX SCRIPT
+
+def _plain_path(path):
+    # The script writes paths into JSON without escaping, so a path that would
+    # need escaping is simply not fingerprinted.
+    for bad in ["\"", "\\", "\n", "\r", "\t"]:
+        if bad in path:
+            return False
+    return True
+
 def _scip_java(target, ctx):
     if JavaInfo not in target or not hasattr(ctx.rule.attr, "srcs"):
         return None
@@ -58,10 +105,13 @@ def _scip_java(target, ctx):
     annotations = info.annotation_processing
 
     source_files = []
+    source_files_as_inputs = []
     source_jars = []
     for src in ctx.rule.files.srcs:
         if src.path.endswith(".java"):
             source_files.append(src.path)
+            if src.is_source and _plain_path(src.path) and not src.path.startswith("external/") and not src.path.startswith("../"):
+                source_files_as_inputs.append(src)
         elif src.path.endswith(".srcjar"):
             source_jars.append(src)
 
@@ -137,33 +187,46 @@ def _scip_java(target, ctx):
 
     deps = [javac_action.inputs, annotations.processor_classpath]
 
+    manifest = ctx.actions.declare_file(ctx.label.name + ".scip-inputs.json")
+    script = ctx.actions.declare_file(ctx.label.name + ".scip-index.sh")
+    source_list = ctx.actions.declare_file(ctx.label.name + ".scip-sources.txt")
+    ctx.actions.write(output = script, content = _INDEX_SCRIPT)
+    ctx.actions.write(
+        output = source_list,
+        content = "".join([src.path + "\n" for src in source_files_as_inputs]),
+    )
+
+    # The action runs in the execroot (sandboxed or not), so bazel-out paths
+    # resolve directly. The indexing and the recording of its inputs are one
+    # action on purpose: see _INDEX_SCRIPT.
     ctx.actions.run_shell(
-        # The action runs in the execroot (sandboxed or not), so bazel-out
-        # paths resolve directly. Prefix them with $PWD to make them absolute,
-        # which keeps them unambiguous regardless of how scip-java resolves
-        # relative paths.
-        command = "\"{}\" index --no-cleanup --aggregate.allow-empty-index --targetroot \"$PWD/{}\" --scip-config \"$PWD/{}\" --output \"$PWD/{}\"".format(
+        command = "sh \"$@\"",
+        arguments = [
+            script.path,
             ctx.var["scip_java_binary"],
             targetroot.path,
             build_config_path.path,
             scip_output.path,
-        ),
+            manifest.path,
+            source_list.path,
+            json.encode(str(ctx.label)),
+            json.encode(ctx.bin_dir.path),
+        ],
         env = {
             "JAVA_HOME": ctx.var["java_home"],
             "NO_PROGRESS_BAR": "true",
         },
         mnemonic = "ScipJavaIndex",
-        inputs = depset([build_config_path] + output_dir, transitive = deps),
-        outputs = [scip_output, targetroot],
+        inputs = depset([build_config_path, script, source_list] + output_dir, transitive = deps),
+        outputs = [scip_output, targetroot, manifest],
     )
-
-    return scip_output
+    return [scip_output, manifest]
 
 def _scip_java_aspect(target, ctx):
-    scip = _scip_java(target, ctx)
-    if not scip:
+    outputs = _scip_java(target, ctx)
+    if not outputs:
         return []
-    return [OutputGroupInfo(scip = [scip])]
+    return [OutputGroupInfo(scip = outputs)]
 
 scip_java_aspect = aspect(
     _scip_java_aspect,

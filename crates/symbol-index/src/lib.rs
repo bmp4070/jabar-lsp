@@ -270,6 +270,40 @@ impl ExactSizeIterator for References<'_> {}
 struct Occurrence {
     range: Range,
     symbol: u32,
+    /// `ROLE_*` bits of every merged occurrence of this symbol at this range.
+    roles: u8,
+}
+
+/// The occurrence declares the symbol (SCIP `Definition` role).
+const ROLE_DEFINITION: u8 = 1;
+/// The occurrence is an `import` statement.
+const ROLE_IMPORT: u8 = 2;
+
+impl Occurrence {
+    /// Orders by position, then by id. Ids are interning order, so the order of
+    /// equal ranges must never be consulted for a semantic choice.
+    fn sort_key(&self) -> (u32, u32, u32, u32, u32) {
+        (
+            self.range.start_line,
+            self.range.start_col,
+            self.range.end_line,
+            self.range.end_col,
+            self.symbol,
+        )
+    }
+}
+
+/// Sorts a file's occurrences and merges rows for one symbol at one range,
+/// keeping the union of their roles.
+fn normalize_occurrences(occurrences: &mut Vec<Occurrence>) {
+    occurrences.sort_by_key(Occurrence::sort_key);
+    occurrences.dedup_by(|dup, kept| {
+        let same = dup.range == kept.range && dup.symbol == kept.symbol;
+        if same {
+            kept.roles |= dup.roles;
+        }
+        same
+    });
 }
 
 /// Symbols and references, keyed for lookup.
@@ -560,10 +594,19 @@ impl SymbolIndex {
                     }
                     **mask |= 1u16 << buckets[symbol_id as usize];
                 }
-                self.occurrences
-                    .entry(path.clone())
-                    .or_default()
-                    .push(Occurrence { range, symbol: symbol_id });
+                self.occurrences.entry(path.clone()).or_default().push(Occurrence {
+                    range,
+                    symbol: symbol_id,
+                    roles: (if roles & SymbolRole::Definition as i32 != 0 {
+                        ROLE_DEFINITION
+                    } else {
+                        0
+                    }) | (if roles & SymbolRole::Import as i32 != 0 {
+                        ROLE_IMPORT
+                    } else {
+                        0
+                    }),
+                });
 
                 if roles & SymbolRole::Definition as i32 != 0 {
                     let info = meta.get(occ.symbol.as_str());
@@ -636,16 +679,7 @@ impl SymbolIndex {
             // Ordered once per document so lookup can stop early. SCIP emits
             // occurrences in source order already, but nothing guarantees it.
             if let Some(occurrences) = self.occurrences.get_mut(&path) {
-                occurrences.sort_by_key(|o| {
-                    (
-                        o.range.start_line,
-                        o.range.start_col,
-                        o.range.end_line,
-                        o.range.end_col,
-                        o.symbol,
-                    )
-                });
-                occurrences.dedup_by(|a, b| a.range == b.range && a.symbol == b.symbol);
+                normalize_occurrences(occurrences);
             }
         }
         for symbol in touched {
@@ -847,7 +881,16 @@ impl SymbolIndex {
         (results, total)
     }
 
-    /// The symbol whose occurrence covers `(line, col)` in `path`.
+    /// The symbol whose occurrence covers `(line, col)` in `path`, or `None`
+    /// when nothing covers it or the position is genuinely ambiguous.
+    ///
+    /// See [`Self::resolve_at`] for the selection policy and for the candidates
+    /// of an ambiguous position.
+    pub fn symbol_at(&self, path: &str, line: u32, col: u32) -> Option<&str> {
+        self.resolve_at(path, line, col).selected
+    }
+
+    /// Resolves the symbol under `(line, col)` with a deterministic policy.
     ///
     /// `col` is a UTF-16 code unit offset, matching what the index stores — the
     /// caller converts from the client's encoding first.
@@ -856,12 +899,29 @@ impl SymbolIndex {
     /// identifier does not select it. That matches how editors place a caret and
     /// avoids `foo|(bar)` resolving to `foo` when the user means the call.
     ///
-    /// When occurrences overlap — a generic type argument inside a wider type
-    /// reference — the narrowest wins, since that is what the cursor is most
-    /// precisely on.
-    pub fn symbol_at(&self, path: &str, line: u32, col: u32) -> Option<&str> {
-        let occurrences = self.occurrences.get(path)?;
+    /// The narrowest covering range wins, since that is what the cursor is most
+    /// precisely on. Several symbols can occupy exactly that range: scip-java
+    /// emits an implicit default constructor at the class name, and a
+    /// `new Foo()` expression carries both the type and the constructor at the
+    /// type name. Those ties are settled by what the occurrences *are*, never by
+    /// the order shards were read or symbols were interned:
+    ///
+    /// 1. one type declared there: the type (an implicit constructor is the
+    ///    class's own artefact, not something the user wrote);
+    /// 2. no declaration but exactly one constructor beside a type reference:
+    ///    the constructor (an instantiation or constructor reference);
+    /// 3. exactly one declaration of any other kind: that declaration;
+    /// 4. anything else is [`ResolutionReason::Ambiguous`], listing every
+    ///    candidate in symbol order and selecting none.
+    pub fn resolve_at(&self, path: &str, line: u32, col: u32) -> SymbolResolution<'_> {
+        let Some(occurrences) = self.occurrences.get(path) else {
+            return SymbolResolution::unresolved();
+        };
         let mut best: Option<&Occurrence> = None;
+        // Other occurrences at exactly `best`'s range, including `best` once
+        // there is more than one. Empty -- and unallocated -- on the common path.
+        let mut tied: Vec<&Occurrence> = Vec::new();
+        let mut covering = 0usize;
         for occ in occurrences {
             // Sorted by start, so once a start is past the cursor's line we are
             // done -- multi-line ranges starting earlier are already seen.
@@ -871,15 +931,76 @@ impl SymbolIndex {
             if !covers(&occ.range, line, col) {
                 continue;
             }
-            let narrower = match best {
-                None => true,
-                Some(current) => span_len(&occ.range) < span_len(&current.range),
-            };
-            if narrower {
+            covering += 1;
+            let Some(current) = best else {
                 best = Some(occ);
+                continue;
+            };
+            let (len, current_len) = (span_len(&occ.range), span_len(&current.range));
+            if len < current_len {
+                best = Some(occ);
+                tied.clear();
+            } else if len == current_len && occ.range == current.range {
+                if tied.is_empty() {
+                    tied.push(current);
+                }
+                tied.push(occ);
             }
         }
-        best.map(|o| self.symbol_names[o.symbol as usize].as_str())
+        let Some(best) = best else { return SymbolResolution::unresolved() };
+        let name = |occ: &Occurrence| self.symbol_names[occ.symbol as usize].as_str();
+        let unique = if covering == 1 {
+            ResolutionReason::ExactOccurrence
+        } else {
+            ResolutionReason::NarrowestRange
+        };
+        if tied.is_empty() {
+            return SymbolResolution {
+                selected: Some(name(best)),
+                candidates: Vec::new(),
+                reason: unique,
+            };
+        }
+        self.settle_tie(&tied, name)
+    }
+
+    fn settle_tie<'a>(
+        &'a self,
+        tied: &[&Occurrence],
+        name: impl Fn(&Occurrence) -> &'a str,
+    ) -> SymbolResolution<'a> {
+        let mut group: Vec<(&'a str, SymbolClass, bool)> = tied
+            .iter()
+            .map(|occ| {
+                let symbol = name(occ);
+                (symbol, SymbolClass::of(symbol), occ.roles & ROLE_DEFINITION != 0)
+            })
+            .collect();
+        group.sort_unstable_by(|a, b| a.0.cmp(b.0));
+        let candidates: Vec<&'a str> = group.iter().map(|g| g.0).collect();
+        let only = |mut matching: Vec<&'a str>| (matching.len() == 1).then(|| matching.remove(0));
+        let types_declared =
+            only(group.iter().filter(|g| g.1 == SymbolClass::Type && g.2).map(|g| g.0).collect());
+        let constructors: Vec<&'a str> =
+            group.iter().filter(|g| g.1 == SymbolClass::Constructor).map(|g| g.0).collect();
+        let types = group.iter().filter(|g| g.1 == SymbolClass::Type).count();
+        let any_type_declared = group.iter().any(|g| g.1 == SymbolClass::Type && g.2);
+        let declared = only(group.iter().filter(|g| g.2).map(|g| g.0).collect());
+
+        let (selected, reason) = if let Some(ty) = types_declared {
+            (Some(ty), ResolutionReason::TypeDeclaration)
+        } else if any_type_declared {
+            (None, ResolutionReason::Ambiguous)
+        } else if types > 0 && constructors.len() == 1 && group.len() == types + 1 {
+            (Some(constructors[0]), ResolutionReason::ConstructorInvocation)
+        } else if types == 0 && constructors.len() == 1 && declared == Some(constructors[0]) {
+            (Some(constructors[0]), ResolutionReason::ExplicitConstructor)
+        } else if let Some(symbol) = declared {
+            (Some(symbol), ResolutionReason::SemanticRole)
+        } else {
+            (None, ResolutionReason::Ambiguous)
+        };
+        SymbolResolution { selected, candidates, reason }
     }
 
     /// The innermost callable whose declaration span contains `range`.
@@ -1120,6 +1241,81 @@ fn covers(range: &Range, line: u32, col: u32) -> bool {
         return false;
     }
     true
+}
+
+/// How a position was resolved to a symbol.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ResolutionReason {
+    /// Exactly one occurrence covers the position.
+    ExactOccurrence,
+    /// Several ranges cover the position and one is strictly narrowest.
+    NarrowestRange,
+    /// A type declaration beat constructors declared at the same range.
+    TypeDeclaration,
+    /// An explicit constructor declaration.
+    ExplicitConstructor,
+    /// A constructor beat the type it constructs at the same range.
+    ConstructorInvocation,
+    /// Exactly one of several equal-range symbols is declared there.
+    SemanticRole,
+    /// Several symbols occupy the range and nothing distinguishes them.
+    Ambiguous,
+    /// Nothing covers the position.
+    Unresolved,
+}
+
+/// The outcome of resolving a source position, including what lost.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SymbolResolution<'a> {
+    pub selected: Option<&'a str>,
+    /// Every symbol at the winning range, sorted by symbol string. Empty when
+    /// one occurrence was unambiguously narrowest.
+    pub candidates: Vec<&'a str>,
+    pub reason: ResolutionReason,
+}
+
+impl SymbolResolution<'_> {
+    fn unresolved() -> Self {
+        Self { selected: None, candidates: Vec::new(), reason: ResolutionReason::Unresolved }
+    }
+
+    pub fn is_ambiguous(&self) -> bool {
+        self.reason == ResolutionReason::Ambiguous
+    }
+}
+
+/// What a SCIP symbol string denotes, as far as selection cares.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum SymbolClass {
+    Type,
+    Constructor,
+    Other,
+}
+
+impl SymbolClass {
+    /// Classifies by the symbol's last descriptor, which scip-java fixes: a
+    /// type ends in `#`, a constructor is `` `<init>`(...). `` after the owner.
+    fn of(symbol: &str) -> Self {
+        if symbol.ends_with('#') {
+            return Self::Type;
+        }
+        match symbol.rsplit_once('#') {
+            Some((_, tail)) if tail.starts_with("`<init>`(") && tail.ends_with(").") => {
+                Self::Constructor
+            }
+            _ => Self::Other,
+        }
+    }
+}
+
+/// The symbol's kind for display, from its descriptor alone.
+pub fn symbol_kind_of(symbol: &str) -> SymbolKind {
+    match SymbolClass::of(symbol) {
+        SymbolClass::Type => SymbolKind::Class,
+        SymbolClass::Constructor => SymbolKind::Constructor,
+        SymbolClass::Other => SymbolKind::Other,
+    }
 }
 
 /// A comparable size for a range, for picking the narrowest of several.
@@ -1813,8 +2009,8 @@ mod tests {
         index.occurrences.insert(
             "java/A.java".into(),
             vec![
-                Occurrence { range: r(2, 4, 2, 15), symbol: outer_call },
-                Occurrence { range: r(7, 4, 7, 16), symbol: nested_call },
+                Occurrence { range: r(2, 4, 2, 15), symbol: outer_call, roles: 0 },
+                Occurrence { range: r(7, 4, 7, 16), symbol: nested_call, roles: 0 },
             ],
         );
 
