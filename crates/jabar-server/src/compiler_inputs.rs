@@ -402,4 +402,18 @@ mod tests {
         let stored = std::fs::read_to_string(sidecar_of(&shard.path)).unwrap();
         assert!(!stored.contains("SecretBody"));
     }
+
+    /// The aspect cannot run without Bazel here, so this only pins the contract
+    /// the two sides share: file name, schema version, digest algorithm, origin.
+    /// It does not show the generated manifest is correct.
+    #[test]
+    fn the_aspect_source_names_the_fields_the_reader_requires() {
+        let aspect = include_str!("../../build-model/aspects/scip_java.bzl");
+        assert!(aspect.contains(&format!(".scip{SIDECAR_SUFFIX}")));
+        assert!(aspect.contains(&format!("\\\"schemaVersion\\\":{SCHEMA_VERSION}")));
+        assert!(aspect.contains(&format!("\\\"origin\\\":\\\"{ORIGIN}\\\"")));
+        for field in ["shardIdentity", "algorithm", "compilerInputDigest", "configurationId"] {
+            assert!(aspect.contains(field), "{field}");
+        }
+    }
 }

@@ -1,5 +1,7 @@
 # Derived from scip-code/scip-java at commit 0e47f47c4aebf47ce7f739eb51fa50938f3356d5.
-# Modified by Jabar in 2026 to index targets whose sources are entirely .srcjar files.
+# Modified by Jabar in 2026 to index targets whose sources are entirely .srcjar files
+# and to record the digests of the source files the compiler action was given
+# (see `<name>.scip-inputs.json` below).
 
 """
 Bazel aspect to run scip-java against a Java Bazel codebase.
@@ -58,10 +60,13 @@ def _scip_java(target, ctx):
     annotations = info.annotation_processing
 
     source_files = []
+    source_files_as_inputs = []
     source_jars = []
     for src in ctx.rule.files.srcs:
         if src.path.endswith(".java"):
             source_files.append(src.path)
+            if src.is_source and not src.path.startswith("external/") and not src.path.startswith("../"):
+                source_files_as_inputs.append(src)
         elif src.path.endswith(".srcjar"):
             source_jars.append(src)
 
@@ -157,13 +162,60 @@ def _scip_java(target, ctx):
         outputs = [scip_output, targetroot],
     )
 
-    return scip_output
+    manifest = _inputs_manifest(ctx, scip_output, source_files_as_inputs)
+    return [scip_output, manifest]
+
+def _shell_quote(text):
+    return "'" + text.replace("'", "'\\''") + "'"
+
+def _inputs_manifest(ctx, scip_output, sources):
+    """Records what the compiler was given, beside the shard it produced.
+
+    The manifest is built from the very artifacts Bazel hands the indexing
+    action, in the same build, so it describes the bytes the compiler read and
+    not whatever is in the working tree afterwards. It names the exact shard by
+    sha256, so a shard rebuilt without it cannot inherit an old manifest.
+
+    Only checked-in sources of the main repository are listed. Generated files,
+    extracted source jars and external repositories have no workspace path to
+    compare against, so their documents are left unfingerprinted and stay
+    unverified. A document compiled by several targets appears in several
+    manifests; Jabar reports disagreement between them as a conflict.
+    """
+    manifest = ctx.actions.declare_file(ctx.label.name + ".scip-inputs.json")
+    script = ctx.actions.declare_file(ctx.label.name + ".scip-inputs.sh")
+    lines = [
+        "set -eu",
+        "digest() { if command -v sha256sum >/dev/null 2>&1; then sha256sum \"$1\" | cut -d' ' -f1; else shasum -a 256 \"$1\" | cut -d' ' -f1; fi; }",
+        "shard=$(digest \"$1\")",
+        "{",
+        "printf '{\"schemaVersion\":1,\"shardIdentity\":{\"algorithm\":\"sha256\",\"digest\":\"%s\"},\"target\":%s,\"configurationId\":%s,\"indexer\":\"scip-java\",\"documents\":[' \"$shard\" " +
+        _shell_quote(json.encode(str(ctx.label))) + " " + _shell_quote(json.encode(ctx.bin_dir.path)),
+        "sep=''",
+    ]
+    for src in sources:
+        lines.append("d=$(digest {path}); printf '%s{{\"path\":%s,\"algorithm\":\"sha256\",\"compilerInputDigest\":\"%s\",\"origin\":\"compiler_action_input\"}}' \"$sep\" {encoded} \"$d\"; sep=','".format(
+            path = _shell_quote(src.path),
+            encoded = _shell_quote(json.encode(src.path)),
+        ))
+    lines.append("printf ']}\\n'")
+    lines.append("} > \"$2\"")
+    ctx.actions.write(output = script, content = "\n".join(lines) + "\n")
+    ctx.actions.run_shell(
+        command = "sh \"$1\" \"$2\" \"$3\"",
+        arguments = [script.path, scip_output.path, manifest.path],
+        inputs = [script, scip_output] + sources,
+        outputs = [manifest],
+        mnemonic = "ScipJavaInputs",
+        progress_message = "Recording compiler inputs for {label}".format(label = ctx.label),
+    )
+    return manifest
 
 def _scip_java_aspect(target, ctx):
-    scip = _scip_java(target, ctx)
-    if not scip:
+    outputs = _scip_java(target, ctx)
+    if not outputs:
         return []
-    return [OutputGroupInfo(scip = [scip])]
+    return [OutputGroupInfo(scip = outputs)]
 
 scip_java_aspect = aspect(
     _scip_java_aspect,
