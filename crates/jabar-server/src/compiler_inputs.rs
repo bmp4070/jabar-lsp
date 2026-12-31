@@ -87,6 +87,8 @@ pub enum Rejection {
     UnknownOrigin,
     UnsafePath,
     ConflictingDocument,
+    /// The shard on disk is no longer the one the index was loaded from.
+    ShardChanged,
 }
 
 impl std::fmt::Display for Rejection {
@@ -102,6 +104,7 @@ impl std::fmt::Display for Rejection {
             Self::UnknownOrigin => f.write_str("digest is not from a compiler action input"),
             Self::UnsafePath => f.write_str("unsafe document path"),
             Self::ConflictingDocument => f.write_str("document listed with different digests"),
+            Self::ShardChanged => f.write_str("shard changed after the index was loaded"),
         }
     }
 }
@@ -190,6 +193,56 @@ pub fn read_for_shard(shard: &Path) -> Result<Option<ShardInputs>, Rejection> {
     }))
 }
 
+/// The (length, modification time) identity `ShardMetadata` records at load.
+pub(crate) fn identity_of(path: &Path) -> Option<(u64, u64)> {
+    let meta = std::fs::metadata(path).ok()?;
+    let nanos = meta.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?.as_nanos();
+    Some((meta.len(), u64::try_from(nanos).ok()?))
+}
+
+/// Reads the manifest beside `path`, but only on behalf of the shard the index
+/// was loaded from. A manifest that matches the bytes on disk now is not
+/// enough: if the shard was rebuilt after it was loaded, the occurrences being
+/// served are the old ones and the new manifest describes different input.
+/// The identity is checked before and after the shard is hashed. The identity
+/// is (length, mtime) only: no shard digest is computed at load, so a rewrite
+/// that keeps both unchanged is a residual risk.
+pub fn read_bound(path: &Path, loaded: &ShardMetadata) -> Result<Option<ShardInputs>, Rejection> {
+    // A broken symlink is not "no manifest": it is a manifest we cannot read.
+    match std::fs::symlink_metadata(sidecar_of(path)) {
+        Ok(_) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(_) => return Err(Rejection::Unreadable),
+    }
+    let expected = (loaded.len, loaded.modified_ns);
+    if identity_of(path) != Some(expected) {
+        return Err(Rejection::ShardChanged);
+    }
+    let inputs = read_for_shard(path)?;
+    if identity_of(path) != Some(expected) {
+        return Err(Rejection::ShardChanged);
+    }
+    Ok(inputs)
+}
+
+/// Fingerprint of every sidecar beside the shards (presence, length, mtime), so
+/// a scan result is never reused after a manifest appears, vanishes or changes.
+pub fn sidecar_fingerprint(dir: &Path, shards: &[ShardMetadata]) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    for shard in shards {
+        hasher.update(shard.path.as_os_str().as_encoded_bytes());
+        match identity_of(&sidecar_of(&dir.join(&shard.path))) {
+            Some((len, ns)) => {
+                hasher.update([1]);
+                hasher.update(len.to_le_bytes());
+                hasher.update(ns.to_le_bytes());
+            }
+            None => hasher.update([0]),
+        }
+    }
+    hasher.finalize().into()
+}
+
 /// The merged compiler record for a shard set.
 #[derive(Default, Debug)]
 pub struct Collected {
@@ -220,7 +273,7 @@ impl Collected {
 pub fn collect(dir: &Path, shards: &[ShardMetadata]) -> Collected {
     let mut collected = Collected::default();
     for shard in shards {
-        match read_for_shard(&dir.join(&shard.path)) {
+        match read_bound(&dir.join(&shard.path), shard) {
             Ok(Some(inputs)) => collected.merge(inputs),
             Ok(None) => {}
             Err(reason) => collected.rejected.push((shard.path.clone(), reason)),
@@ -241,7 +294,8 @@ mod tests {
     fn shard_in(dir: &Path, name: &str, bytes: &str) -> ShardMetadata {
         let path = dir.join(name);
         std::fs::write(&path, bytes).unwrap();
-        ShardMetadata { path, len: bytes.len() as u64, modified_ns: 1 }
+        let (len, modified_ns) = identity_of(&path).unwrap();
+        ShardMetadata { path, len, modified_ns }
     }
 
     fn manifest(shard_bytes: &str, documents: Value) -> Value {
@@ -403,15 +457,134 @@ mod tests {
         assert!(!stored.contains("SecretBody"));
     }
 
-    /// The aspect cannot run without Bazel here, so this only pins the contract
-    /// the two sides share: file name, schema version, digest algorithm, origin.
-    /// It does not show the generated manifest is correct.
+    #[test]
+    fn a_manifest_for_a_shard_rebuilt_after_it_was_loaded_is_rejected() {
+        let dir = tempfile::tempdir().unwrap();
+        let loaded = shard_in(dir.path(), "a.scip", "shard-a");
+        // The build rewrites the shard and publishes a manifest that is valid
+        // for the new bytes. The index in memory was decoded from the old ones.
+        std::fs::write(&loaded.path, "shard-a-rebuilt-with-new-occurrences").unwrap();
+        write_manifest(
+            &loaded,
+            &manifest("shard-a-rebuilt-with-new-occurrences", json!([document("src/A.java", "x")])),
+        );
+        assert!(read_for_shard(&loaded.path).unwrap().is_some(), "valid for the bytes on disk");
+        let collected = collect(Path::new(""), std::slice::from_ref(&loaded));
+        assert!(collected.inputs.is_empty());
+        assert_eq!(collected.accepted, 0);
+        assert_eq!(collected.rejected[0].1, Rejection::ShardChanged);
+        // A loader that decoded the rebuilt shard gets the manifest.
+        let current = ShardMetadata {
+            path: loaded.path.clone(),
+            len: identity_of(&loaded.path).unwrap().0,
+            modified_ns: identity_of(&loaded.path).unwrap().1,
+        };
+        assert_eq!(collect(Path::new(""), &[current]).accepted, 1);
+    }
+
+    #[test]
+    fn the_sidecar_fingerprint_changes_when_a_manifest_appears_or_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let shard = shard_in(dir.path(), "a.scip", "shard-a");
+        let relative = ShardMetadata { path: "a.scip".into(), ..shard.clone() };
+        let none = sidecar_fingerprint(dir.path(), std::slice::from_ref(&relative));
+        write_manifest(&shard, &manifest("shard-a", json!([document("src/A.java", "x")])));
+        let one = sidecar_fingerprint(dir.path(), std::slice::from_ref(&relative));
+        assert_ne!(none, one);
+        std::fs::write(sidecar_of(&shard.path), b"{}").unwrap();
+        assert_ne!(one, sidecar_fingerprint(dir.path(), &[relative]));
+    }
+
+    /// The generated indexing script, extracted from the aspect and executed
+    /// with a stand-in for scip-java. The Starlark around it is not run, but
+    /// everything that decides what the manifest says is.
+    fn run_aspect_script(mutate_during_index: bool) -> (serde_json::Value, String) {
+        let aspect = include_str!("../../build-model/aspects/scip_java.bzl");
+        let begin = "# BEGIN INDEX SCRIPT\n_INDEX_SCRIPT = r\"\"\"";
+        let start = aspect.find(begin).expect("script start") + begin.len();
+        let end = aspect[start..].find("\"\"\"\n# END INDEX SCRIPT").expect("script end") + start;
+        let script = &aspect[start..end];
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(root.join("src/Stable.java"), "class Stable {}").unwrap();
+        std::fs::write(root.join("src/Edited.java"), "class Edited {}").unwrap();
+        std::fs::write(root.join("index.sh"), script).unwrap();
+        std::fs::write(root.join("sources.txt"), "src/Stable.java\nsrc/Edited.java\n").unwrap();
+        let edit = if mutate_during_index {
+            "echo 'class Edited { int saved; }' > src/Edited.java"
+        } else {
+            ":"
+        };
+        // A fake scip-java: writes the shard named by --output.
+        std::fs::write(
+            root.join("fake-scip-java"),
+            format!(
+                "#!/bin/sh\nwhile [ $# -gt 0 ]; do [ \"$1\" = --output ] && out=\"$2\"; shift; done\n{edit}\nprintf 'shard-bytes' > \"$out\"\n"
+            ),
+        )
+        .unwrap();
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(
+                root.join("fake-scip-java"),
+                std::fs::Permissions::from_mode(0o755),
+            )
+            .unwrap();
+        }
+        let status = std::process::Command::new("sh")
+            .current_dir(root)
+            .args([
+                "index.sh",
+                "./fake-scip-java",
+                "targetroot",
+                "config.json",
+                "out.scip",
+                "out.scip-inputs.json",
+                "sources.txt",
+                "\"//payments:service\"",
+                "\"cfg\"",
+            ])
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let manifest = std::fs::read_to_string(root.join("out.scip-inputs.json")).unwrap();
+        (serde_json::from_str(&manifest).unwrap(), manifest)
+    }
+
+    #[test]
+    fn the_indexing_script_records_inputs_the_compiler_could_have_read() {
+        let (value, _) = run_aspect_script(false);
+        assert_eq!(value["schemaVersion"], 1);
+        assert_eq!(value["shardIdentity"]["digest"], digest("shard-bytes"));
+        let docs = value["documents"].as_array().unwrap();
+        let paths: Vec<_> = docs.iter().map(|d| d["path"].as_str().unwrap()).collect();
+        assert_eq!(paths, ["src/Stable.java", "src/Edited.java"]);
+        assert_eq!(docs[0]["compilerInputDigest"], digest("class Stable {}"));
+        assert_eq!(docs[0]["origin"], ORIGIN);
+    }
+
+    #[test]
+    fn a_source_saved_while_the_compiler_ran_is_left_out_of_the_manifest() {
+        let (value, text) = run_aspect_script(true);
+        let paths: Vec<_> = value["documents"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|d| d["path"].as_str().unwrap())
+            .collect();
+        assert_eq!(paths, ["src/Stable.java"], "{text}");
+    }
+
+    /// Pins the contract the two sides share: file name, schema version,
+    /// digest algorithm, origin.
     #[test]
     fn the_aspect_source_names_the_fields_the_reader_requires() {
         let aspect = include_str!("../../build-model/aspects/scip_java.bzl");
         assert!(aspect.contains(&format!(".scip{SIDECAR_SUFFIX}")));
-        assert!(aspect.contains(&format!("\\\"schemaVersion\\\":{SCHEMA_VERSION}")));
-        assert!(aspect.contains(&format!("\\\"origin\\\":\\\"{ORIGIN}\\\"")));
+        assert!(aspect.contains(&format!("\"schemaVersion\":{SCHEMA_VERSION}")));
+        assert!(aspect.contains(&format!("\"origin\":\"{ORIGIN}\"")));
         for field in ["shardIdentity", "algorithm", "compilerInputDigest", "configurationId"] {
             assert!(aspect.contains(field), "{field}");
         }

@@ -170,6 +170,8 @@ pub struct Observations {
     newest_shard_ns: Option<u64>,
     /// (accepted, rejected) sidecar manifests for this shard generation.
     manifests: (usize, usize),
+    /// How many shards the loaded index was built from.
+    shard_count: usize,
     pending: bool,
     scope: Mutex<RequestScope>,
 }
@@ -250,6 +252,7 @@ impl Observations {
             hashes,
             compiler,
             manifests,
+            shard_count: shards.len(),
             newest_shard_ns: shards.iter().map(|s| s.modified_ns).max(),
             ..Self::default()
         })
@@ -300,6 +303,18 @@ impl Observations {
     }
 
     pub fn evidence(&self, root: &Path, path: &str) -> Evidence {
+        self.evidence_of(root, path, true)
+    }
+
+    /// Like [`Observations::stale`], but the file is not entered in the
+    /// request's provenance summary. For routing decisions that look at files
+    /// the answer will not necessarily use.
+    #[cfg(any(test, feature = "native-semantic"))]
+    pub fn stale_unrecorded(&self, root: &Path, path: &str) -> bool {
+        self.evidence_of(root, path, false).provenance.known_stale()
+    }
+
+    fn evidence_of(&self, root: &Path, path: &str, record: bool) -> Evidence {
         let observation = self.hashes.get(path);
         let compiler = self.compiler.get(path);
         let mut reason = None;
@@ -351,7 +366,7 @@ impl Observations {
         };
         {
             let mut scope = self.scope.lock().unwrap();
-            if scope.active {
+            if record && scope.active {
                 scope.seen.insert(path.to_owned(), (provenance, observation.is_some()));
             }
         }
@@ -397,6 +412,13 @@ impl Observations {
     pub fn manifests(&self) -> (usize, usize) {
         self.manifests
     }
+
+    /// Whether every shard of the loaded index has an accepted manifest. Only
+    /// then can an answer that consulted no file claim to be verified: with a
+    /// shard lacking one, "nothing was found" may be the unverified part.
+    pub fn fully_manifested(&self) -> bool {
+        self.shard_count > 0 && self.manifests == (self.shard_count, 0)
+    }
 }
 
 /// The compiler record for a shard generation, scanned once and then served
@@ -408,6 +430,14 @@ fn compiler_inputs_for(
     shard_dir: &Path,
     shards: &[ShardMetadata],
 ) -> Result<(HashMap<String, CompilerInput>, (usize, usize))> {
+    // The cache is keyed by the sidecars as well as the shards: a manifest that
+    // lands after its shard (or is replaced) must not be hidden by a scan made
+    // before it existed.
+    let mut keyed = Sha256::new();
+    keyed.update(generation);
+    keyed.update(crate::compiler_inputs::sidecar_fingerprint(shard_dir, shards));
+    let scan_key: [u8; 32] = keyed.finalize().into();
+    let generation = &scan_key;
     let scanned: Option<(usize, usize)> = tx
         .query_row(
             "SELECT accepted, rejected FROM compiler_input_scans_v1 WHERE generation=?",
@@ -484,6 +514,94 @@ mod tests {
 
     fn observed(dir: &Path, modified_ns: u64) -> Observations {
         Observations::load(dir, dir, &shards(modified_ns), [PATH.to_owned()].into_iter()).unwrap()
+    }
+
+    fn shard_with_manifest(dir: &Path, with_manifest: bool) -> Vec<ShardMetadata> {
+        let shard = dir.join("a.scip");
+        std::fs::write(&shard, "shard-bytes").unwrap();
+        if with_manifest {
+            write_manifest(dir);
+        }
+        let (len, modified_ns) = crate::compiler_inputs::identity_of(&shard).unwrap();
+        vec![ShardMetadata { path: "a.scip".into(), len, modified_ns }]
+    }
+
+    fn write_manifest(dir: &Path) {
+        let digest: String =
+            Sha256::digest(b"shard-bytes").iter().map(|b| format!("{b:02x}")).collect();
+        let source: String =
+            Sha256::digest(b"class PaymentService {}").iter().map(|b| format!("{b:02x}")).collect();
+        let manifest = serde_json::json!({
+            "schemaVersion": 1,
+            "shardIdentity": { "algorithm": "sha256", "digest": digest },
+            "target": "//pay:service",
+            "configurationId": "cfg",
+            "indexer": "scip-java",
+            "documents": [{
+                "path": PATH, "algorithm": "sha256",
+                "compilerInputDigest": source, "origin": "compiler_action_input",
+            }],
+        });
+        std::fs::write(dir.join("a.scip-inputs.json"), serde_json::to_vec(&manifest).unwrap())
+            .unwrap();
+    }
+
+    #[test]
+    fn a_manifest_that_lands_after_its_shard_is_picked_up_on_the_next_load() {
+        // Finding 5: the scan used to be cached per shard generation, so a
+        // sidecar written later was never seen, even across restarts.
+        let dir = workspace();
+        let shards = shard_with_manifest(dir.path(), false);
+        let load = |shards: &[ShardMetadata]| {
+            Observations::load(dir.path(), dir.path(), shards, [PATH.to_owned()].into_iter())
+                .unwrap()
+        };
+        let first = load(&shards);
+        assert_eq!(first.manifests(), (0, 0));
+        assert!(!first.fully_manifested());
+        write_manifest(dir.path());
+        let second = load(&shards);
+        assert_eq!(second.manifests(), (1, 0));
+        assert!(second.fully_manifested());
+        assert_eq!(second.evidence(dir.path(), PATH).provenance, Provenance::CompilerInputVerified);
+    }
+
+    #[test]
+    fn a_manifest_for_a_shard_rebuilt_after_loading_does_not_verify_the_loaded_occurrences() {
+        // Finding 2: the index was loaded from the old shard; a rebuild then
+        // wrote a new shard and a manifest that validates against it.
+        let dir = workspace();
+        let loaded = shard_with_manifest(dir.path(), false);
+        std::fs::write(dir.path().join("a.scip"), "shard-bytes").unwrap();
+        write_manifest(dir.path());
+        let stale_identity = vec![ShardMetadata { len: loaded[0].len + 1, ..loaded[0].clone() }];
+        let observations = Observations::load(
+            dir.path(),
+            dir.path(),
+            &stale_identity,
+            [PATH.to_owned()].into_iter(),
+        )
+        .unwrap();
+        assert_eq!(observations.manifests(), (0, 1));
+        assert!(!observations.fully_manifested());
+        assert_ne!(
+            observations.evidence(dir.path(), PATH).provenance,
+            Provenance::CompilerInputVerified
+        );
+    }
+
+    #[test]
+    fn a_routing_probe_does_not_enter_the_provenance_summary() {
+        // Finding 6: native routing used to check every snapshot file with
+        // `stale`, filling the summary with files the answer never used.
+        let dir = workspace();
+        let observations = observed(dir.path(), u64::MAX);
+        observations.begin_request();
+        assert!(!observations.stale_unrecorded(dir.path(), PATH));
+        assert_eq!(observations.request_summary().total(), 0);
+        assert!(!observations.stale(dir.path(), PATH));
+        assert_eq!(observations.request_summary().total(), 1);
+        observations.end_request();
     }
 
     #[test]
