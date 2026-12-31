@@ -267,6 +267,7 @@ impl Server {
                 QueryStatus::Resolved
             };
         }
+        self.record_provenance(&mut answer);
         answer.enforce(options.requirements);
         Ok(serde_json::to_value(answer)?)
     }
@@ -379,6 +380,39 @@ impl Server {
             .collect();
         answer.warnings.push("Multiple symbols occupy the requested source range".into());
         Ok(true)
+    }
+
+    /// Reports the source provenance this request established and lets only
+    /// compiler-verified evidence raise freshness.
+    fn record_provenance(&self, answer: &mut QueryResult) {
+        let summary = self.observations.request_summary();
+        let compiler = answer.resolution == ResolutionKind::CompilerIndexed;
+        // Nothing consulted is vacuously verified only when nothing was
+        // returned; a non-empty answer must name the files it relies on.
+        let report = summary.report(answer.results.is_empty());
+        if compiler
+            && report.compiler_input_verified
+            && summary.total() > 0
+            && answer.freshness == Freshness::Unknown
+        {
+            answer.freshness = Freshness::Current;
+        }
+        if summary.compiler_input_mismatch > 0 {
+            answer.warnings.push("Source content differs from the compiler input".into());
+        }
+        if summary.any_known_stale() {
+            answer.warnings.push(
+                "Some source files changed since the compiler indexed them; results from them are not current".into(),
+            );
+        }
+        if compiler && !report.compiler_input_verified && !summary.any_known_stale() {
+            answer.warnings.push(
+                "Compiler input provenance is unverified; the index may not describe the current source".into(),
+            );
+        }
+        if compiler || summary.total() > 0 {
+            answer.provenance = Some(report);
+        }
     }
 
     fn declarations(

@@ -1,21 +1,210 @@
-//! First observation is a change detector, never proof of compiler provenance.
+//! Source provenance: what is known about the bytes a symbol index was built from.
+//!
+//! Three independent facts can be recorded for a source file, and they are not
+//! interchangeable:
+//!
+//! * the **compiler input hash**: the digest of the file as the compiler action
+//!   read it, captured while the index was produced (see `compiler_inputs`);
+//! * the **observation hash**: the digest of the file when this server first
+//!   looked at it. This is a change detector only. A file edited between the
+//!   compile and the first look is hashed in its edited form and then reads as
+//!   unchanged, so an observation can never prove the index describes the file;
+//! * the **current hash**: the digest of the file now.
+//!
+//! Only a compiler input hash equal to the current hash yields
+//! [`Provenance::CompilerInputVerified`]. Everything else is weaker, and an
+//! unchanged observation is deliberately reported as `UnchangedSinceObservation`
+//! rather than as anything that reads like "current".
 use anyhow::Result;
 use rusqlite::{Connection, params};
+use serde::Serialize;
 use sha2::{Digest, Sha256};
-use std::{collections::HashMap, path::Path};
+use std::{
+    collections::{BTreeMap, HashMap},
+    path::Path,
+    sync::Mutex,
+};
 use symbol_index::ShardMetadata;
+
+/// What is known about one file relative to the index that describes it.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Provenance {
+    /// The compiler read exactly the bytes now on disk.
+    CompilerInputVerified,
+    /// The compiler read different bytes from those now on disk.
+    CompilerInputMismatch,
+    /// No compiler evidence, and the file differs from our first observation.
+    ChangedSinceObservation,
+    /// No compiler evidence; the file matches our first observation. This says
+    /// nothing about whether the observation matched the compiler's input.
+    UnchangedSinceObservation,
+    /// Nothing is known, or what is known is contradictory or unreadable.
+    Unknown,
+    /// The file no longer exists.
+    Missing,
+    /// Evidence is still being gathered.
+    Checking,
+}
+
+impl Provenance {
+    /// A location in this state must not be presented as describing the file.
+    pub fn known_stale(self) -> bool {
+        matches!(self, Self::CompilerInputMismatch | Self::ChangedSinceObservation | Self::Missing)
+    }
+}
+
+/// Everything consulted to reach a [`Provenance`], for explanation and tests.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Evidence {
+    pub generation: String,
+    pub path: String,
+    pub compiler_input_hash: Option<Vec<u8>>,
+    pub observation_hash: Option<Vec<u8>>,
+    pub current_hash: Option<Vec<u8>>,
+    pub provenance: Provenance,
+    /// Why the evidence was downgraded, when it was.
+    pub reason: Option<&'static str>,
+}
+
+/// The compiler's recorded digest for a path, or the fact that sources disagree.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum CompilerInput {
+    Hash(Vec<u8>),
+    /// Two shards recorded different digests for one path. Neither is trusted.
+    Conflict,
+}
+
+/// Counts of the files a request consulted, by provenance.
+#[derive(Default, Clone, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProvenanceSummary {
+    pub compiler_input_verified: usize,
+    pub compiler_input_mismatch: usize,
+    pub changed_since_observation: usize,
+    pub unchanged_since_observation: usize,
+    pub unknown: usize,
+    pub missing: usize,
+    pub checking: usize,
+    /// Files for which a first-observation hash existed, whatever else is known.
+    pub observation_available: usize,
+}
+
+impl ProvenanceSummary {
+    pub fn total(&self) -> usize {
+        self.compiler_input_verified
+            + self.compiler_input_mismatch
+            + self.changed_since_observation
+            + self.unchanged_since_observation
+            + self.unknown
+            + self.missing
+            + self.checking
+    }
+
+    /// Every consulted file was proven to match the compiler's input.
+    pub fn all_verified(&self) -> bool {
+        self.total() == self.compiler_input_verified
+    }
+
+    pub fn any_known_stale(&self) -> bool {
+        self.compiler_input_mismatch + self.changed_since_observation + self.missing > 0
+    }
+
+    /// The response shape: three booleans for quick reading plus the counts
+    /// they were derived from. `vacuous` says whether an answer that consulted
+    /// no files may still count as verified (it returned nothing to verify).
+    pub fn report(&self, vacuous: bool) -> ProvenanceReport {
+        ProvenanceReport {
+            compiler_input_verified: self.all_verified() && (self.total() > 0 || vacuous),
+            observation_available: self.observation_available > 0,
+            changed_since_observation: self.changed_since_observation > 0,
+            files: self.clone(),
+        }
+    }
+
+    fn count(&mut self, provenance: Provenance) {
+        match provenance {
+            Provenance::CompilerInputVerified => self.compiler_input_verified += 1,
+            Provenance::CompilerInputMismatch => self.compiler_input_mismatch += 1,
+            Provenance::ChangedSinceObservation => self.changed_since_observation += 1,
+            Provenance::UnchangedSinceObservation => self.unchanged_since_observation += 1,
+            Provenance::Unknown => self.unknown += 1,
+            Provenance::Missing => self.missing += 1,
+            Provenance::Checking => self.checking += 1,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProvenanceReport {
+    pub compiler_input_verified: bool,
+    pub observation_available: bool,
+    pub changed_since_observation: bool,
+    pub files: ProvenanceSummary,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+enum Current {
+    Present(Vec<u8>),
+    Missing,
+    Unreadable,
+}
+
+/// State that lives for exactly one request, so a path is read and hashed at
+/// most once however many operations consult it.
+#[derive(Default)]
+struct RequestScope {
+    active: bool,
+    digests: HashMap<String, Current>,
+    seen: BTreeMap<String, (Provenance, bool)>,
+}
 
 #[derive(Default)]
 pub struct Observations {
+    generation: String,
     hashes: HashMap<String, Vec<u8>>,
+    compiler: HashMap<String, CompilerInput>,
+    /// The newest shard write time. A source file modified after this cannot
+    /// have been fully described by the shards; used only as a downgrade hint.
+    newest_shard_ns: Option<u64>,
+    /// (accepted, rejected) sidecar manifests for this shard generation.
+    manifests: (usize, usize),
+    pending: bool,
+    scope: Mutex<RequestScope>,
 }
 
+/// The digest of a workspace file as the server reads it.
 pub(crate) fn digest(root: &Path, path: &str) -> Option<Vec<u8>> {
     let bytes = paths::workspace::read(root, path, paths::workspace::MAX_SOURCE_BYTES).ok()?;
     Some(Sha256::digest(bytes).to_vec())
 }
 
+fn read_current(root: &Path, path: &str) -> Current {
+    match paths::workspace::read(root, path, paths::workspace::MAX_SOURCE_BYTES) {
+        Ok(bytes) => Current::Present(Sha256::digest(bytes).to_vec()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Current::Missing,
+        Err(_) => Current::Unreadable,
+    }
+}
+
+fn modified_ns(root: &Path, path: &str) -> Option<u64> {
+    let file = paths::workspace::checked_path(root, Path::new(path)).ok()?;
+    let nanos =
+        file.metadata().ok()?.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?;
+    u64::try_from(nanos.as_nanos()).ok()
+}
+
+pub(crate) fn generation_of(shards: &[ShardMetadata]) -> Result<[u8; 32]> {
+    Ok(Sha256::digest(serde_json::to_vec(shards)?).into())
+}
+
 impl Observations {
+    /// An observation set that has not finished loading.
+    pub fn pending() -> Self {
+        Self { pending: true, ..Self::default() }
+    }
+
     pub fn load(
         root: &Path,
         shards: &[ShardMetadata],
@@ -28,7 +217,11 @@ impl Observations {
         )?)?;
         db.busy_timeout(std::time::Duration::from_secs(2))?;
         db.execute_batch("CREATE TABLE IF NOT EXISTS observations(generation BLOB, path TEXT, hash BLOB, PRIMARY KEY(generation,path)) WITHOUT ROWID;")?;
-        let generation = Sha256::digest(serde_json::to_vec(shards)?);
+        let generation = generation_of(shards)?;
+        db.execute_batch(
+            "CREATE TABLE IF NOT EXISTS compiler_inputs_v1(generation BLOB, path TEXT, hash BLOB, conflict INTEGER, PRIMARY KEY(generation,path)) WITHOUT ROWID;
+             CREATE TABLE IF NOT EXISTS compiler_input_scans_v1(generation BLOB PRIMARY KEY, accepted INTEGER, rejected INTEGER) WITHOUT ROWID;",
+        )?;
         let tx = db.transaction()?;
         let mut hashes = HashMap::new();
         {
@@ -49,15 +242,366 @@ impl Observations {
                 hashes.insert(path, hash);
             }
         }
+        let (compiler, manifests) = compiler_inputs_for(&tx, &generation, shards)?;
         tx.commit()?;
-        Ok(Self { hashes })
+        Ok(Self {
+            generation: hex(&generation),
+            hashes,
+            compiler,
+            manifests,
+            newest_shard_ns: shards.iter().map(|s| s.modified_ns).max(),
+            ..Self::default()
+        })
     }
 
+    /// Attaches the compiler's own record of the bytes it read.
+    #[cfg(test)]
+    pub fn with_compiler_inputs(mut self, inputs: HashMap<String, CompilerInput>) -> Self {
+        self.compiler = inputs;
+        self
+    }
+
+    /// Starts memoizing digests. Every request must be bracketed by this and
+    /// [`Observations::end_request`] so no digest outlives the request that read it.
+    pub fn begin_request(&self) {
+        *self.scope.lock().unwrap() = RequestScope { active: true, ..RequestScope::default() };
+    }
+
+    pub fn end_request(&self) {
+        *self.scope.lock().unwrap() = RequestScope::default();
+    }
+
+    /// The provenance of every file consulted since the request began.
+    pub fn request_summary(&self) -> ProvenanceSummary {
+        let mut summary = ProvenanceSummary::default();
+        for (provenance, observed) in self.scope.lock().unwrap().seen.values() {
+            summary.count(*provenance);
+            summary.observation_available += usize::from(*observed);
+        }
+        summary
+    }
+
+    fn current(&self, root: &Path, path: &str) -> Current {
+        {
+            let scope = self.scope.lock().unwrap();
+            if let Some(hit) = scope.digests.get(path) {
+                return hit.clone();
+            }
+        }
+        // Hashing happens outside the lock so one slow file never blocks
+        // another thread asking about a different path.
+        let read = read_current(root, path);
+        let mut scope = self.scope.lock().unwrap();
+        if scope.active {
+            scope.digests.insert(path.to_owned(), read.clone());
+        }
+        read
+    }
+
+    pub fn evidence(&self, root: &Path, path: &str) -> Evidence {
+        let observation = self.hashes.get(path);
+        let compiler = self.compiler.get(path);
+        let mut reason = None;
+        let current = if observation.is_none() && compiler.is_none() {
+            // Nothing to compare against: avoid reading a file we cannot judge.
+            None
+        } else {
+            Some(self.current(root, path))
+        };
+        let provenance = match (compiler, observation, &current) {
+            (Some(CompilerInput::Conflict), ..) => {
+                reason = Some("shards recorded conflicting compiler input digests");
+                Provenance::Unknown
+            }
+            (Some(CompilerInput::Hash(_)), _, Some(Current::Missing)) => Provenance::Missing,
+            (Some(CompilerInput::Hash(_)), _, Some(Current::Unreadable)) => {
+                reason = Some("the source could not be read to compare with the compiler input");
+                Provenance::Unknown
+            }
+            (Some(CompilerInput::Hash(wanted)), _, Some(Current::Present(now))) => {
+                if wanted == now {
+                    Provenance::CompilerInputVerified
+                } else {
+                    Provenance::CompilerInputMismatch
+                }
+            }
+            (None, Some(_), Some(Current::Missing)) => Provenance::Missing,
+            (None, Some(_), Some(Current::Unreadable)) => {
+                reason = Some("the source could not be read");
+                Provenance::Unknown
+            }
+            (None, Some(seen), Some(Current::Present(now))) if seen != now => {
+                Provenance::ChangedSinceObservation
+            }
+            (None, Some(_), Some(Current::Present(_))) => {
+                // Unchanged since we first looked, but a file written after the
+                // shards were may have been edited before that look.
+                if self.newer_than_shards(root, path) {
+                    reason = Some(
+                        "the source was modified after the index was built and has no compiler input fingerprint",
+                    );
+                    Provenance::Unknown
+                } else {
+                    Provenance::UnchangedSinceObservation
+                }
+            }
+            _ if self.pending => Provenance::Checking,
+            _ => Provenance::Unknown,
+        };
+        {
+            let mut scope = self.scope.lock().unwrap();
+            if scope.active {
+                scope.seen.insert(path.to_owned(), (provenance, observation.is_some()));
+            }
+        }
+        Evidence {
+            generation: self.generation.clone(),
+            path: path.to_owned(),
+            compiler_input_hash: match compiler {
+                Some(CompilerInput::Hash(h)) => Some(h.clone()),
+                _ => None,
+            },
+            observation_hash: observation.cloned(),
+            current_hash: match current {
+                Some(Current::Present(h)) => Some(h),
+                _ => None,
+            },
+            provenance,
+            reason,
+        }
+    }
+
+    fn newer_than_shards(&self, root: &Path, path: &str) -> bool {
+        match (self.newest_shard_ns, modified_ns(root, path)) {
+            (Some(shards), Some(file)) => file > shards,
+            _ => false,
+        }
+    }
+
+    /// Whether a location in `path` is known not to match the index.
     pub fn stale(&self, root: &Path, path: &str) -> bool {
-        self.hashes.get(path).is_some_and(|hash| digest(root, path).as_ref() != Some(hash))
+        self.evidence(root, path).provenance.known_stale()
     }
 
     pub fn contains(&self, path: &str) -> bool {
         self.hashes.contains_key(path)
+    }
+
+    #[cfg(test)]
+    pub fn generation(&self) -> &str {
+        &self.generation
+    }
+
+    /// How many compiler input manifests were accepted and rejected.
+    pub fn manifests(&self) -> (usize, usize) {
+        self.manifests
+    }
+}
+
+/// The compiler record for a shard generation, scanned once and then served
+/// from the same database. The scan and its rows commit together, so a reader
+/// never sees a half-published set.
+fn compiler_inputs_for(
+    tx: &rusqlite::Transaction<'_>,
+    generation: &[u8; 32],
+    shards: &[ShardMetadata],
+) -> Result<(HashMap<String, CompilerInput>, (usize, usize))> {
+    let scanned: Option<(usize, usize)> = tx
+        .query_row(
+            "SELECT accepted, rejected FROM compiler_input_scans_v1 WHERE generation=?",
+            [generation.as_slice()],
+            |r| Ok((r.get::<_, i64>(0)? as usize, r.get::<_, i64>(1)? as usize)),
+        )
+        .ok();
+    if let Some(counts) = scanned {
+        let mut inputs = HashMap::new();
+        let mut stmt =
+            tx.prepare("SELECT path, hash, conflict FROM compiler_inputs_v1 WHERE generation=?")?;
+        for row in stmt.query_map([generation.as_slice()], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, Vec<u8>>(1)?, r.get::<_, i64>(2)?))
+        })? {
+            let (path, hash, conflict) = row?;
+            inputs.insert(
+                path,
+                if conflict != 0 { CompilerInput::Conflict } else { CompilerInput::Hash(hash) },
+            );
+        }
+        return Ok((inputs, counts));
+    }
+    let collected = crate::compiler_inputs::collect(shards);
+    for (shard, reason) in &collected.rejected {
+        tracing::warn!(shard = %shard.display(), %reason, "ignoring compiler input manifest");
+    }
+    {
+        let mut insert =
+            tx.prepare("INSERT OR REPLACE INTO compiler_inputs_v1 VALUES (?1,?2,?3,?4)")?;
+        for (path, input) in &collected.inputs {
+            match input {
+                CompilerInput::Hash(hash) => {
+                    insert.execute(params![generation.as_slice(), path, hash, 0])?
+                }
+                CompilerInput::Conflict => {
+                    insert.execute(params![generation.as_slice(), path, Vec::<u8>::new(), 1])?
+                }
+            };
+        }
+    }
+    let counts = (collected.accepted, collected.rejected.len());
+    tx.execute(
+        "INSERT OR REPLACE INTO compiler_input_scans_v1 VALUES (?1,?2,?3)",
+        params![generation.as_slice(), counts.0 as i64, counts.1 as i64],
+    )?;
+    Ok((collected.inputs, counts))
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn shards(modified_ns: u64) -> Vec<ShardMetadata> {
+        vec![ShardMetadata { path: "a.scip".into(), len: 1, modified_ns }]
+    }
+
+    fn workspace() -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("src")).unwrap();
+        std::fs::write(dir.path().join("src/PaymentService.java"), "class PaymentService {}")
+            .unwrap();
+        dir
+    }
+
+    fn sha(text: &str) -> Vec<u8> {
+        Sha256::digest(text.as_bytes()).to_vec()
+    }
+
+    const PATH: &str = "src/PaymentService.java";
+
+    fn observed(dir: &Path, modified_ns: u64) -> Observations {
+        Observations::load(dir, &shards(modified_ns), [PATH.to_owned()].into_iter()).unwrap()
+    }
+
+    #[test]
+    fn an_unchanged_observation_is_never_reported_as_compiler_verified() {
+        let dir = workspace();
+        let observations = observed(dir.path(), u64::MAX);
+        let evidence = observations.evidence(dir.path(), PATH);
+        assert_eq!(evidence.provenance, Provenance::UnchangedSinceObservation);
+        assert!(evidence.compiler_input_hash.is_none());
+        assert!(!observations.stale(dir.path(), PATH));
+    }
+
+    #[test]
+    fn a_change_after_observation_is_stale() {
+        let dir = workspace();
+        let observations = observed(dir.path(), u64::MAX);
+        std::fs::write(dir.path().join(PATH), "class PaymentService { int x; }").unwrap();
+        assert_eq!(
+            observations.evidence(dir.path(), PATH).provenance,
+            Provenance::ChangedSinceObservation
+        );
+        assert!(observations.stale(dir.path(), PATH));
+    }
+
+    #[test]
+    fn a_file_edited_before_first_observation_is_unknown_not_unchanged() {
+        // The compile saw one version; the file was edited; only then did the
+        // server look. The observation matches the file, not the compiler.
+        let dir = workspace();
+        let observations = observed(dir.path(), 1);
+        let evidence = observations.evidence(dir.path(), PATH);
+        assert_eq!(evidence.provenance, Provenance::Unknown);
+        assert!(evidence.reason.unwrap().contains("modified after the index"));
+        assert!(!evidence.provenance.known_stale());
+    }
+
+    #[test]
+    fn matching_compiler_input_verifies_and_mismatching_input_is_stale() {
+        let dir = workspace();
+        let current = sha("class PaymentService {}");
+        let verified = observed(dir.path(), 1).with_compiler_inputs(
+            [(PATH.to_owned(), CompilerInput::Hash(current))].into_iter().collect(),
+        );
+        // Even though the file is newer than the shard, the compiler's own
+        // record settles it.
+        assert_eq!(
+            verified.evidence(dir.path(), PATH).provenance,
+            Provenance::CompilerInputVerified
+        );
+        let mismatched = observed(dir.path(), u64::MAX).with_compiler_inputs(
+            [(PATH.to_owned(), CompilerInput::Hash(sha("class PaymentService { int old; }")))]
+                .into_iter()
+                .collect(),
+        );
+        let evidence = mismatched.evidence(dir.path(), PATH);
+        // The observation equals the file, so a pure observation would call
+        // this unchanged. The compiler record is what exposes the edit.
+        assert_eq!(evidence.observation_hash, evidence.current_hash);
+        assert_eq!(evidence.provenance, Provenance::CompilerInputMismatch);
+        assert!(mismatched.stale(dir.path(), PATH));
+    }
+
+    #[test]
+    fn conflicting_compiler_records_are_not_trusted() {
+        let dir = workspace();
+        let observations = observed(dir.path(), u64::MAX).with_compiler_inputs(
+            [(PATH.to_owned(), CompilerInput::Conflict)].into_iter().collect(),
+        );
+        let evidence = observations.evidence(dir.path(), PATH);
+        assert_eq!(evidence.provenance, Provenance::Unknown);
+        assert!(evidence.reason.unwrap().contains("conflicting"));
+    }
+
+    #[test]
+    fn deleted_and_unknown_files_are_distinguished() {
+        let dir = workspace();
+        let observations = observed(dir.path(), u64::MAX);
+        std::fs::remove_file(dir.path().join(PATH)).unwrap();
+        assert_eq!(observations.evidence(dir.path(), PATH).provenance, Provenance::Missing);
+        assert!(observations.stale(dir.path(), PATH));
+        assert_eq!(
+            observations.evidence(dir.path(), "src/Other.java").provenance,
+            Provenance::Unknown
+        );
+        assert!(!observations.stale(dir.path(), "src/Other.java"));
+        assert_eq!(
+            Observations::pending().evidence(dir.path(), PATH).provenance,
+            Provenance::Checking
+        );
+    }
+
+    #[test]
+    fn a_request_reads_each_file_once_and_never_reuses_a_digest_across_requests() {
+        let dir = workspace();
+        let observations = observed(dir.path(), u64::MAX);
+        observations.begin_request();
+        assert!(!observations.stale(dir.path(), PATH));
+        // An edit mid-request is not observed: the request has one view.
+        std::fs::write(dir.path().join(PATH), "class PaymentService { int x; }").unwrap();
+        assert!(!observations.stale(dir.path(), PATH));
+        assert_eq!(observations.request_summary().unchanged_since_observation, 1);
+        observations.end_request();
+        // The next request sees the edit; outside a request nothing is cached.
+        assert!(observations.stale(dir.path(), PATH));
+        std::fs::write(dir.path().join(PATH), "class PaymentService {}").unwrap();
+        assert!(!observations.stale(dir.path(), PATH));
+    }
+
+    #[test]
+    fn the_baseline_is_persisted_per_shard_generation() {
+        let dir = workspace();
+        let first = observed(dir.path(), u64::MAX);
+        std::fs::write(dir.path().join(PATH), "class PaymentService { int x; }").unwrap();
+        // Same shards: the persisted baseline is kept, so the edit is seen.
+        let second = observed(dir.path(), u64::MAX);
+        assert_eq!(first.generation(), second.generation());
+        assert!(second.stale(dir.path(), PATH));
+        // A rebuilt shard set is a new generation and a new baseline.
+        let third = observed(dir.path(), u64::MAX - 1);
+        assert_ne!(first.generation(), third.generation());
+        assert!(!third.stale(dir.path(), PATH));
     }
 }

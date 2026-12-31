@@ -1067,7 +1067,7 @@ impl Server {
             startup_state: "unavailable",
             startup_error: None,
             source: None,
-            observations: Observations::default(),
+            observations: Observations::pending(),
             coverage: None,
             external_stale: FxHashSet::default(),
             sqlite: None,
@@ -1798,6 +1798,14 @@ impl Server {
     }
 
     fn dispatch(&mut self, request: Request) -> Result<serde_json::Value, RequestError> {
+        // Digests are shared inside one request and never across requests.
+        self.observations.begin_request();
+        let result = self.dispatch_request(request);
+        self.observations.end_request();
+        result
+    }
+
+    fn dispatch_request(&mut self, request: Request) -> Result<serde_json::Value, RequestError> {
         // Requests arriving after `shutdown` must be refused, per the spec.
         if self.shutdown_requested {
             return Err(RequestError::new(
@@ -2747,19 +2755,23 @@ impl Server {
         root: &AbsPathBuf,
     ) -> Result<(), RequestError> {
         let path = VfsPath::Real(root.join(relative));
-        if !self.stale_documents.contains(&path)
-            && !self.observations.stale(Path::new(root.as_str()), relative)
-        {
+        let provenance = self.observations.evidence(Path::new(root.as_str()), relative).provenance;
+        if !self.stale_documents.contains(&path) && !provenance.known_stale() {
             return Ok(());
         }
 
         guard.mark_stale(true);
         guard.mark_failed(telemetry::Failure::IndexUnavailable);
+        // Say which kind of evidence condemned the file: a compiler mismatch is
+        // proof the index describes other bytes, not merely a later edit.
+        let cause = if provenance == crate::freshness::Provenance::CompilerInputMismatch {
+            "Source content differs from the compiler input"
+        } else {
+            "changed after the symbol index was built"
+        };
         Err(RequestError::new(
             ErrorCode::ContentModified,
-            format!(
-                "`{relative}` changed after the symbol index was built; rebuild the index before running a positional query"
-            ),
+            format!("`{relative}`: {cause}; rebuild the index before running a positional query"),
         ))
     }
 
@@ -3178,6 +3190,10 @@ impl Server {
             } else {
                 crate::analysis::Freshness::Stale
             },
+            compiler_input_manifests: {
+                let (accepted, rejected) = self.observations.manifests();
+                ManifestCounts { accepted, rejected }
+            },
             index_backend: if self.sqlite.is_some() {
                 "sqlite"
             } else if self.index.is_some() {
@@ -3252,6 +3268,13 @@ impl Drop for Server {
 /// The payload of [`STATUS_REQUEST`].
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
+pub struct ManifestCounts {
+    pub accepted: usize,
+    pub rejected: usize,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct Status {
     pub workspace_root: Option<String>,
     pub build_graph_available: bool,
@@ -3262,6 +3285,9 @@ pub struct Status {
     pub native: Option<crate::source::Progress>,
     pub semantic_engine: Option<&'static str>,
     pub source_freshness: crate::analysis::Freshness,
+    /// Compiler input manifests accepted and rejected for the loaded shards.
+    /// Without an accepted manifest no file can be compiler-verified.
+    pub compiler_input_manifests: ManifestCounts,
     pub index_backend: &'static str,
     /// Legacy availability flag for the verified SQLite generation.
     pub definition_index_loaded: bool,

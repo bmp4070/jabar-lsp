@@ -89,6 +89,9 @@ pub struct QueryResult {
     /// Present only for `status: "ambiguous"`.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub candidates: Vec<Candidate>,
+    /// What was established about the source files this answer consulted.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub provenance: Option<crate::freshness::ProvenanceReport>,
     pub results: Vec<Value>,
 }
 
@@ -124,6 +127,7 @@ impl QueryResult {
             warnings: vec![],
             stale_results_suppressed: 0,
             candidates: vec![],
+            provenance: None,
             results: vec![],
         }
     }
@@ -151,6 +155,15 @@ impl QueryResult {
             (
                 requirements.require_compiler && self.resolution != ResolutionKind::CompilerIndexed,
                 "compiler evidence is unavailable",
+            ),
+            // A compiler-indexed answer is only compiler-grade if the index
+            // was built from the bytes now on disk. An unverified or changed
+            // source fails closed, whatever the shard says.
+            (
+                requirements.require_compiler
+                    && self.resolution == ResolutionKind::CompilerIndexed
+                    && !self.provenance.as_ref().is_some_and(|p| p.compiler_input_verified),
+                "compiler input provenance is unverified",
             ),
         ] {
             if missing {
