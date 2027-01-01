@@ -43,6 +43,7 @@ impl Operation {
 
 struct Page {
     key: u64,
+    reference_key: u64,
     offset: usize,
     limit: usize,
     reference: Option<ReferenceCursor>,
@@ -68,12 +69,22 @@ impl Page {
         })?;
         map.remove("cursor");
         map.remove("limit");
-        let key = keys.hash_one((generation, params.to_string()));
-        let mut page =
-            Self { key, offset: 0, limit, reference: None, continuation: options.cursor.is_some() };
+        let query = params.to_string();
+        let key = keys.hash_one((generation, &query));
+        // Tagged SCIP cursors carry their own source fingerprint. Other
+        // backends page by offset and still require the full generation.
+        let reference_key = keys.hash_one(&query);
+        let mut page = Self {
+            key,
+            reference_key,
+            offset: 0,
+            limit,
+            reference: None,
+            continuation: options.cursor.is_some(),
+        };
         if let Some(token) = options.cursor.as_deref() {
             let (base, tag) = token.split_once(':').map_or((token, None), |(s, t)| (s, Some(t)));
-            let key = tag.map_or(key, |tag| keys.hash_one((key, tag)));
+            let key = tag.map_or(key, |tag| keys.hash_one((reference_key, tag)));
             let Some(offset) = parse_cursor(keys, key, base) else { return Ok(None) };
             if offset.checked_add(limit).is_none() {
                 return Ok(None);
@@ -254,7 +265,10 @@ impl QueryContext<'_> {
             }
             result => result?,
         }
-        if answer.generation != self.query_generation() && page.continuation {
+        if page.continuation
+            && page.reference.is_none()
+            && answer.generation != self.query_generation()
+        {
             return Ok(expired());
         }
         answer.returned = answer.results.len();
@@ -294,6 +308,12 @@ impl QueryContext<'_> {
         if let Some(operation) = op.semantic()
             && self.try_semantic(operation, &params, page, answer)?
         {
+            if page.reference.is_some() {
+                return Err(RequestError::new(
+                    ErrorCode::ContentModified,
+                    "reference backend changed".into(),
+                ));
+            }
             return Ok(());
         }
         let compiler = self.state.has_compiler();
@@ -562,11 +582,20 @@ impl QueryContext<'_> {
         if let Some(token) = &page.reference {
             params["cursor"] = json!(token)
         }
-        let mut response = self.find_references(params, true)?;
+        let (mut response, fingerprint) = self.find_references(params, true)?;
         let Some(symbol) = response["symbol"].as_str().filter(|s| !s.is_empty()) else {
             return Ok(());
         };
         answer.symbol = Some(symbol.to_owned());
+        // The CLI also compares generations when collecting pages with --all.
+        if page.continuation || !response["nextCursor"].is_null() {
+            let generation = self.state.reference_cursor_keys.hash_one((
+                page.reference_key,
+                symbol,
+                fingerprint,
+            ));
+            answer.generation = format!("{generation:016x}");
+        }
         answer.stale_results_suppressed =
             response["staleResultsSuppressed"].as_u64().unwrap_or_default() as usize;
         answer.total = response["total"].as_u64().map(|n| n as usize);
@@ -577,7 +606,7 @@ impl QueryContext<'_> {
                 "{}:{}",
                 cursor(
                     &self.state.reference_cursor_keys,
-                    self.state.reference_cursor_keys.hash_one((page.key, &token.tag)),
+                    self.state.reference_cursor_keys.hash_one((page.reference_key, &token.tag)),
                     token.ordinal
                 ),
                 token.tag

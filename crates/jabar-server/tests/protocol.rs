@@ -508,6 +508,8 @@ fn status_reports_a_healthy_server() {
 #[test]
 fn reference_pages_preserve_ranking_and_expire_on_reload() {
     let temp = tempfile::tempdir().unwrap();
+    std::fs::create_dir(temp.path().join("src")).unwrap();
+    std::fs::write(temp.path().join("src/B.java"), "Foo").unwrap();
     let dir = temp.path().join(".jabar/index");
     std::fs::create_dir_all(&dir).unwrap();
     let mut shard = scip::types::Index::new();
@@ -552,6 +554,8 @@ fn reference_pages_preserve_ranking_and_expire_on_reload() {
     assert_eq!(first["locations"][0]["range"]["start"]["line"], 0);
     assert_eq!(first["locations"][1]["range"]["start"]["line"], 1);
     assert!(first["nextCursor"].is_object());
+    let caller = root.join("src/B.java").unwrap();
+    open(&harness, caller.as_str(), "Foo");
     params["cursor"] = first["nextCursor"].clone();
     params["limit"] = json!(5000);
     let id = harness.send_request("jabar/references", params.clone());
@@ -559,6 +563,10 @@ fn reference_pages_preserve_ranking_and_expire_on_reload() {
     assert_eq!(middle["locations"][0]["uri"], json!(root.join("src/B.java").unwrap()));
     assert_eq!(middle["returned"], 5000);
     assert_eq!(middle["locations"].as_array().unwrap()[..4998], standard.as_array().unwrap()[2..]);
+    harness.send_notification(
+        lsp_types::notification::DidCloseTextDocument::METHOD,
+        json!({"textDocument":{"uri":caller}}),
+    );
     params["cursor"] = middle["nextCursor"].clone();
     let id = harness.send_request("jabar/references", params.clone());
     let last = harness.expect_ok(id);

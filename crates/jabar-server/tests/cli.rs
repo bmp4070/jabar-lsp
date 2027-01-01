@@ -458,6 +458,7 @@ fn native_semantics_resolve_cross_file_edits() {
     let root = tempfile::tempdir().unwrap();
     let src = root.path().join("src");
     std::fs::create_dir(&src).unwrap();
+    std::fs::write(src.join("MODULE.bazel"), "").unwrap();
     std::fs::write(
         src.join("Target.java"),
         "class Target { static void call() {} static void unused() {} }",
@@ -528,16 +529,46 @@ fn a_running_source_daemon_adopts_new_shards() {
 #[test]
 fn stale_filtering_preserves_pages_and_restores_declarations() {
     let root = fanout();
-    // Source-only symbols can now arrive before the compiler generation.
+    run(&root, &["start", "--mode", "hybrid"]);
+    wait_for_hybrid(&root);
     assert_eq!(run(&root, &["references", "src/Target.java", "0", "27"])["total"], 103);
+    let revision = || run(&root, &["status"])["native"]["revision"].as_i64().unwrap();
+    let wait_for_symbol = |previous, name: &str| {
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while revision() <= previous || run(&root, &["symbol", name])[0]["name"] != name {
+            assert!(Instant::now() < deadline, "source update for {name} did not settle");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    };
     let caller = root.path().join("src/Caller000.java");
     let original = std::fs::read(&caller).unwrap();
     let first = run(&root, &["symbol", "Caller000"]);
     assert_eq!(first[0]["name"], "Caller000");
+    let before_edit = revision();
     std::fs::write(&caller, "class Changed {}").unwrap();
+    wait_for_symbol(before_edit, "Changed");
     let page =
         run(&root, &["references", "src/Target.java", "0", "27", "--extended", "--limit", "1"]);
     assert_eq!(page["staleResultsSuppressed"], 1);
+    let plain = run(&root, &["references", "src/Target.java", "0", "27", "--limit", "1"]);
+    let before_add = revision();
+    std::fs::write(root.path().join("src/Unrelated.java"), "class Unrelated {}").unwrap();
+    wait_for_symbol(before_add, "Unrelated");
+    let plain_next = run(
+        &root,
+        &[
+            "references",
+            "src/Target.java",
+            "0",
+            "27",
+            "--limit",
+            "1",
+            "--cursor",
+            &plain["nextCursor"].to_string(),
+        ],
+    );
+    assert_eq!(plain_next["locations"].as_array().unwrap().len(), 1);
+    assert_ne!(plain_next["locations"], plain["locations"]);
     let next = run(
         &root,
         &[
@@ -553,9 +584,39 @@ fn stale_filtering_preserves_pages_and_restores_declarations() {
         ],
     );
     assert_eq!(next["total"], 102);
+    assert_eq!(next["generation"], page["generation"]);
     assert_ne!(page["results"], next["results"]);
+    assert_eq!(next["results"], plain_next["locations"]);
     assert_eq!(run(&root, &["symbol", "Caller000"]), json!([]));
+    let assert_expired = |cursor: &Value| {
+        let expired = command(&root)
+            .args([
+                "references",
+                "src/Target.java",
+                "0",
+                "27",
+                "--extended",
+                "--cursor",
+                cursor.as_str().unwrap(),
+            ])
+            .output()
+            .unwrap();
+        assert_eq!(expired.status.code(), Some(2));
+        assert_eq!(
+            serde_json::from_slice::<Value>(&expired.stdout).unwrap()["status"],
+            "cursor_expired"
+        );
+    };
+    // A second edit leaves the same path suppressed but changes its content.
+    std::fs::write(&caller, "class ChangedAgain {}").unwrap();
+    assert_expired(&next["nextCursor"]);
+    let changed =
+        run(&root, &["references", "src/Target.java", "0", "27", "--extended", "--limit", "1"]);
+    assert_eq!(changed["staleResultsSuppressed"], 1);
+    let before_restore = revision();
     std::fs::write(&caller, original).unwrap();
+    wait_for_symbol(before_restore, "Caller000");
+    assert_expired(&changed["nextCursor"]);
     assert_eq!(run(&root, &["symbol", "Caller000"]), first);
     assert_eq!(run(&root, &["status"])["staleDocuments"], 0);
     run(&root, &["stop"]);
@@ -743,10 +804,18 @@ fn warm_declarations_are_available_while_compiler_discovery_is_blocked() {
 #[test]
 fn a_negative_symbol_result_survives_reconciliation_and_restart() {
     let root = workspace();
+    // Keep the CLI's own request directories outside the source selection
+    // while this test deliberately holds the writer's SQLite lock.
+    std::fs::write(root.path().join(".gitignore"), "run/\n").unwrap();
     for _ in 0..2 {
         run(&root, &["start", "--mode", "native"]);
         let deadline = Instant::now() + Duration::from_secs(3);
-        while run(&root, &["status"])["native"]["initialScanComplete"] != true {
+        // A warm cache can report completion before startup reconciliation ends.
+        loop {
+            let native = &run(&root, &["status"])["native"];
+            if native["initialScanComplete"] == true && native["scanning"] == false {
+                break;
+            }
             assert!(Instant::now() < deadline);
         }
         // Pin the writer in its next reconciliation. Readers still have a
@@ -757,8 +826,13 @@ fn a_negative_symbol_result_survives_reconciliation_and_restart() {
         .unwrap();
         db.execute_batch("BEGIN IMMEDIATE").unwrap();
         run(&root, &["reindex"]);
-        while run(&root, &["status"])["native"]["scanning"] != true {
-            assert!(Instant::now() < deadline);
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            let native = &run(&root, &["status"])["native"];
+            if native["scanning"] == true {
+                break;
+            }
+            assert!(Instant::now() < deadline, "{native}");
         }
         let result = run(&root, &["symbol", "Absent", "--extended"]);
         assert_eq!(result["status"], "no_match");

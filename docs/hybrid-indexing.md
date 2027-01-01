@@ -71,6 +71,8 @@ for schema version 1. The LSP equivalent is `jabar/query` with an
 
 Pass `--cursor TOKEN` with the same operation and filters. A changed query
 or replaced generation expires the token. Restart from the first page.
+SCIP reference pages track the query file and all candidate files, including
+suppressed results. Native indexing of unrelated files can continue between pages.
 Use `--all` to collect pages in one CLI invocation. The CLI buffers the
 result, so use individual pages for broad searches. Legacy references use
 a JSON cursor. Use `--extended` consistently throughout a query.
@@ -148,9 +150,24 @@ common build outputs by default. Set `index.native.include` and
 `index.native.exclude` to workspace-relative glob lists. Explicit includes
 can opt into generated directories. The worker publishes batches of 32
 files into SQLite under `.jabar/index/native`. It reuses declarations by
-SHA-256 content hash, checks metadata every two seconds and repeats content
-verification every 30 seconds. It skips files above 8 MiB. Progress includes
-the number of skipped files. Tree-sitter recovers declarations from incomplete
+SHA-256 content hash and skips files above 8 MiB. After startup, a filesystem
+watch updates changed Java files and affected directories. Editor saves and
+`jabar reindex --file` ask the worker to read the saved file promptly. Unsaved
+buffers stay in the client session. Pending requests for the same file share
+one queue entry. The worker checks for priority requests between directory
+scan batches. On Linux it registers watches only for directories selected by
+the source walk.
+
+An incomplete walk keeps existing declarations for unseen paths, reports
+`native.error` and clears `native.initialScanComplete`. Recovery runs immediately
+on the first failure and waits at least 30 seconds between repeated attempts.
+The worker refreshes the affected subtree after a scoped rescan. It audits
+the workspace after unscoped event loss and every 12 hours
+while the watcher is available. If watch registration fails, it retries and
+audits every 10 minutes. `native.watching` reports source watch registration.
+`compilerWatching` reports compiler watch registration. The top-level
+`watching` is true when either watcher is registered. Progress includes the
+number of skipped files in a discovery pass. Tree-sitter recovers declarations from incomplete
 files and reuses a bounded active syntax tree across edits.
 
 The SQLite compiler cache now stores a path ID with each name. Jabar checks

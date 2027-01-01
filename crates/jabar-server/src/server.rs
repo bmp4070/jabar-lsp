@@ -11,7 +11,7 @@ mod daemon;
 pub use daemon::{Daemon, DaemonRoute};
 mod extended;
 mod symbols;
-use std::hash::{BuildHasher as _, RandomState};
+use std::hash::{BuildHasher as _, Hash as _, Hasher as _, RandomState};
 use std::panic::AssertUnwindSafe;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -822,7 +822,7 @@ impl Server {
                 if retry {
                     return Ok(StartupOutcome::NoIndex);
                 }
-                SourceIndex::start(Path::new(root.as_str()), &config.index.native)
+                SourceIndex::start(Path::new(root.as_str()), &config.index.native, true)
                     .map(|index| {
                         index.map_or(StartupOutcome::NoIndex, |i| {
                             StartupOutcome::Native(Box::new(i))
@@ -911,8 +911,11 @@ impl Server {
             let (send, receive) = crossbeam_channel::bounded(1);
             self.native_rx = receive;
             let options = config.index.native.clone();
+            // Hybrid explicitly requests native discovery even before the first
+            // Java file exists. Auto starts it only when discovery finds Java.
+            let allow_empty = config.index.mode == Mode::Hybrid;
             Some(std::thread::spawn(move || {
-                match SourceIndex::start(Path::new(root.as_str()), &options) {
+                match SourceIndex::start(Path::new(root.as_str()), &options, allow_empty) {
                     Ok(Some(index)) => {
                         let _ = send.send(index);
                     }
@@ -1813,7 +1816,9 @@ impl Server {
             return Ok(json!({"scheduled":true,"file":file}));
         }
         if let Some(source) = &self.state.source {
-            source.reconcile();
+            source
+                .reconcile()
+                .map_err(|err| RequestError::new(ErrorCode::RequestFailed, err.to_string()))?;
         }
         if self.index_dir.is_some() {
             self.schedule_index_refresh(true, true);
@@ -2349,8 +2354,12 @@ impl QueryContext<'_> {
                 .workspace_symbol(request.params, handlers::SEARCH_LIMIT)
                 .and_then(|result| Ok(serde_json::to_value(result.symbols)?)),
             lsp_types::request::GotoDefinition::METHOD => self.goto_definition(request.params),
-            lsp_types::request::References::METHOD => self.find_references(request.params, false),
-            REFERENCES_REQUEST => self.find_references(request.params, true),
+            lsp_types::request::References::METHOD => {
+                self.find_references(request.params, false).map(|(value, _)| value)
+            }
+            REFERENCES_REQUEST => {
+                self.find_references(request.params, true).map(|(value, _)| value)
+            }
             lsp_types::request::HoverRequest::METHOD => self.hover(request.params),
             lsp_types::request::GotoImplementation::METHOD => {
                 self.goto_implementation(request.params)
@@ -2401,12 +2410,16 @@ impl QueryContext<'_> {
         let snapshot =
             source.semantic.lock().unwrap().clone().ok_or_else(|| self.state.index_not_ready())?;
         let read = file_reader(&self.session.documents, root);
-        if snapshot
-            .files()
-            .iter()
-            .any(|file| read(&file.path().to_string_lossy()).as_deref() != Some(file.text.as_str()))
-        {
-            source.reconcile();
+        for file in snapshot.files() {
+            let path = file.path().to_string_lossy();
+            if read(&path).as_deref() == Some(file.text.as_str()) {
+                continue;
+            }
+            if paths::workspace::source(Path::new(root.as_str()), &path).as_deref()
+                != Some(file.text.as_str())
+            {
+                source.request_refresh(&path);
+            }
             return Err(RequestError::new(
                 ErrorCode::ContentModified,
                 "Source changed, native analysis is pending".into(),
@@ -2509,7 +2522,7 @@ impl QueryContext<'_> {
         &mut self,
         params: serde_json::Value,
         extended: bool,
-    ) -> Result<serde_json::Value, RequestError> {
+    ) -> Result<(serde_json::Value, u64), RequestError> {
         let options = if extended {
             ReferenceOptions::deserialize(&params)
                 .map_err(|err| RequestError::new(ErrorCode::InvalidParams, err.to_string()))?
@@ -2570,9 +2583,34 @@ impl QueryContext<'_> {
         let root = root.clone();
         drop(read);
         let suppressed = results.as_ref().map_or(0, |r| r.suppressed);
-        let mut changed_paths: Vec<_> = stale.iter().collect();
-        changed_paths.sort_unstable();
-        let changed = self.state.reference_cursor_keys.hash_one(changed_paths);
+        // The immutable compiler index fixes candidate order. Only the query
+        // file and candidate files can alter this page, including suppressed
+        // candidates that might become visible again. Reuse the request's
+        // cached disk digests so native discovery can proceed independently.
+        let mut fingerprint = self.state.reference_cursor_keys.build_hasher();
+        if extended
+            && (options.cursor.is_some() || results.as_ref().is_some_and(|r| r.next.is_some()))
+        {
+            let mut paths: Vec<_> = checked.iter().map(String::as_str).collect();
+            paths.push(&relative);
+            paths.sort_unstable();
+            paths.dedup();
+            for path in paths {
+                let document = VfsPath::Real(root.join(path));
+                path.hash(&mut fingerprint);
+                stale.contains(path).hash(&mut fingerprint);
+                let disk = self.provenance.current(Path::new(root.as_str()), path);
+                let overlay = self
+                    .session
+                    .documents
+                    .get(&document)
+                    .map(|doc| crate::freshness::Current::from_bytes(doc.text.as_bytes()))
+                    .filter(|content| content != &disk);
+                disk.hash(&mut fingerprint);
+                overlay.hash(&mut fingerprint);
+            }
+        }
+        let changed = fingerprint.finish();
         let mut external = self.state.external_stale.lock().unwrap();
         external.retain(|path| !checked.contains(path));
         external.extend(
@@ -2589,6 +2627,7 @@ impl QueryContext<'_> {
                 doc.position.line,
                 doc.position.character,
                 include_declaration,
+                self.session.encoding == PositionEncoding::Utf8,
                 symbol,
                 changed,
                 ordinal,
@@ -2615,19 +2654,22 @@ impl QueryContext<'_> {
             }
         };
         if !extended {
-            return Ok(serde_json::to_value(locations)?);
+            return Ok((serde_json::to_value(locations)?, changed));
         }
         let next_cursor = next.map(|ordinal| cursor_for(&symbol, ordinal));
-        Ok(serde_json::json!({
-            "symbol": symbol,
-            "staleResultsSuppressed": suppressed,
-            "status": if symbol.is_empty() {"unresolved"}else if total==0 && suppressed>0 {"stale"}else if total==0 {"no_match"}else{"resolved"},
-            "returned": locations.len(),
-            "total": total,
-            "truncated": locations.len() < total,
-            "nextCursor": next_cursor,
-            "locations": locations,
-        }))
+        Ok((
+            serde_json::json!({
+                "symbol": symbol,
+                "staleResultsSuppressed": suppressed,
+                "status": if symbol.is_empty() {"unresolved"}else if total==0 && suppressed>0 {"stale"}else if total==0 {"no_match"}else{"resolved"},
+                "returned": locations.len(),
+                "total": total,
+                "truncated": locations.len() < total,
+                "nextCursor": next_cursor,
+                "locations": locations,
+            }),
+            changed,
+        ))
     }
 
     fn hover(&mut self, params: serde_json::Value) -> Result<serde_json::Value, RequestError> {
@@ -3162,10 +3204,11 @@ impl Server {
     }
 
     fn did_save(&mut self, params: lsp_types::DidSaveTextDocumentParams) {
-        // A save makes disk and the buffer agree. The built index still
-        // describes the previous build and remains stale until a validated
-        // shard generation is installed.
-        tracing::debug!(uri = %params.text_document.uri, "saved; awaiting index rebuild");
+        let relative =
+            self.query().resolve_query(&params.text_document.uri).map(|(_, relative)| relative);
+        if let (Some(source), Some(relative)) = (&self.state.source, relative) {
+            source.request_refresh(&relative);
+        }
     }
 
     fn did_close(&mut self, params: lsp_types::DidCloseTextDocumentParams) {
@@ -3259,7 +3302,9 @@ impl Server {
             index_loading: self.state.index_loading(),
             startup_state,
             startup_error,
-            watching: self.watcher.is_some(),
+            watching: self.watcher.is_some()
+                || self.state.source.as_ref().is_some_and(|source| source.progress().watching),
+            compiler_watching: self.watcher.is_some(),
             index_cache_loaded: self.cache_hit,
             shards_verified: self.state.shards_verified,
             shard_refresh_mode: if self.refresh_intent == RefreshIntent::AwaitingBuild {
@@ -3345,7 +3390,9 @@ pub struct Status {
     pub index_loading: bool,
     pub startup_state: &'static str,
     pub startup_error: Option<String>,
+    /// At least one watcher is registered. See native.watching and compilerWatching.
     pub watching: bool,
+    pub compiler_watching: bool,
     /// True when startup loaded the persisted built-index snapshot.
     pub index_cache_loaded: bool,
     /// Whether the snapshot was compared with the current shard metadata.
