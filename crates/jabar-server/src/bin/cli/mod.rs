@@ -407,6 +407,13 @@ fn start(root: &Path, pipe: &Path, options: &Value) -> Result<Value> {
 fn serve(root: &Path, pipe: &Path, options: Value) -> Result<()> {
     jabar_server::init_tracing();
     jabar_server::bench::init();
+    let result = serve_workspace(root, pipe, options);
+    // After the stop reply, so `jabar stop` is not held up by the flush.
+    jabar_server::stop_telemetry_export();
+    result
+}
+
+fn serve_workspace(root: &Path, pipe: &Path, options: Value) -> Result<()> {
     let background = std::env::var("JABAR_CHILD_OPTIONS").ok();
     let options = match &background {
         Some(json) => serde_json::from_str(json)?,
@@ -425,6 +432,8 @@ fn serve(root: &Path, pipe: &Path, options: Value) -> Result<()> {
         .truncate(false)
         .open(pipe.with_extension("lock"))?;
     lock.try_lock().context("workspace server already running")?;
+    // Only the process holding the lock exports; a losing racer must not.
+    jabar_server::start_telemetry_export();
     let listener = listen(pipe)?;
     let root_path = paths::AbsPathBuf::try_from(root.to_str().context("invalid workspace path")?)
         .map_err(|_| anyhow!("expected an absolute workspace path"))?;

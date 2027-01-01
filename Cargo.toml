@@ -43,6 +43,20 @@ tree-sitter = "0.26.12"
 tree-sitter-java = "0.23.5"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter", "chrono"] }
 
+# Optional OpenTelemetry export (`--features jabar-server/otel`). Default features
+# are off everywhere: no async runtime, no gRPC, no internal SDK logging.
+opentelemetry = { version = "0.33.1", default-features = false, features = ["trace", "metrics"] }
+opentelemetry_sdk = { version = "0.33.1", default-features = false, features = ["trace", "metrics"] }
+opentelemetry-otlp = { version = "0.33.1", default-features = false, features = ["http-proto", "trace", "metrics"] }
+opentelemetry-http = { version = "0.33.1", default-features = false }
+opentelemetry-proto = { version = "0.33.1", default-features = false, features = ["gen-tonic-messages", "trace", "metrics"] }
+async-trait = "0.1"
+bytes = "1"
+http = { version = "1.1", default-features = false, features = ["std"] }
+prost = { version = "0.14", default-features = false, features = ["std"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+ureq = { version = "3.6.1", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots"] }
+
 [workspace.lints.rust]
 rust_2018_idioms = { level = "warn", priority = -1 }
 unused_lifetimes = "warn"

@@ -13,6 +13,8 @@ mod freshness;
 pub mod handlers;
 mod index_cache;
 pub mod line_index;
+#[cfg(all(unix, feature = "otel"))]
+mod otel_signals;
 #[cfg(feature = "native-semantic")]
 mod semantic;
 pub mod server;
@@ -52,4 +54,29 @@ pub fn init_tracing() {
         // just made the line longer.
         .with_timer(tracing_subscriber::fmt::time::ChronoLocal::new("%H:%M:%S%.3f".to_owned()))
         .try_init();
+}
+
+/// Starts OpenTelemetry export for a long-lived process (`jabar --stdio` or
+/// the daemon), if compiled in and enabled. Call once, after
+/// [`init_tracing`]. Pair with [`stop_telemetry_export`] on every exit path.
+///
+/// When export is running, SIGTERM and SIGINT first flush for at most two
+/// seconds and then terminate as they would have.
+pub fn start_telemetry_export() {
+    let status = telemetry::otel::init_from_env();
+    // Only the fixed reason code: never the rejected value.
+    tracing::info!(
+        export = status.export_enabled,
+        reason = status.reason.map(telemetry::otel::Reason::as_str),
+        "opentelemetry"
+    );
+    #[cfg(all(unix, feature = "otel"))]
+    if status.export_enabled {
+        otel_signals::install();
+    }
+}
+
+/// Flushes and stops export within two seconds. A no-op when it never ran.
+pub fn stop_telemetry_export() {
+    telemetry::otel::shutdown();
 }
