@@ -804,10 +804,18 @@ fn warm_declarations_are_available_while_compiler_discovery_is_blocked() {
 #[test]
 fn a_negative_symbol_result_survives_reconciliation_and_restart() {
     let root = workspace();
+    // Keep the CLI's own request directories outside the source selection
+    // while this test deliberately holds the writer's SQLite lock.
+    std::fs::write(root.path().join(".gitignore"), "run/\n").unwrap();
     for _ in 0..2 {
         run(&root, &["start", "--mode", "native"]);
         let deadline = Instant::now() + Duration::from_secs(3);
-        while run(&root, &["status"])["native"]["initialScanComplete"] != true {
+        // A warm cache can report completion before startup reconciliation ends.
+        loop {
+            let native = &run(&root, &["status"])["native"];
+            if native["initialScanComplete"] == true && native["scanning"] == false {
+                break;
+            }
             assert!(Instant::now() < deadline);
         }
         // Pin the writer in its next reconciliation. Readers still have a
@@ -818,8 +826,13 @@ fn a_negative_symbol_result_survives_reconciliation_and_restart() {
         .unwrap();
         db.execute_batch("BEGIN IMMEDIATE").unwrap();
         run(&root, &["reindex"]);
-        while run(&root, &["status"])["native"]["scanning"] != true {
-            assert!(Instant::now() < deadline);
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            let native = &run(&root, &["status"])["native"];
+            if native["scanning"] == true {
+                break;
+            }
+            assert!(Instant::now() < deadline, "{native}");
         }
         let result = run(&root, &["symbol", "Absent", "--extended"]);
         assert_eq!(result["status"], "no_match");

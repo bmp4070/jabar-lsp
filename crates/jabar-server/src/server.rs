@@ -2599,8 +2599,15 @@ impl QueryContext<'_> {
                 let document = VfsPath::Real(root.join(path));
                 path.hash(&mut fingerprint);
                 stale.contains(path).hash(&mut fingerprint);
-                self.session.documents.get(&document).map(|doc| &doc.text).hash(&mut fingerprint);
-                self.provenance.current(Path::new(root.as_str()), path).hash(&mut fingerprint);
+                let disk = self.provenance.current(Path::new(root.as_str()), path);
+                let overlay = self
+                    .session
+                    .documents
+                    .get(&document)
+                    .map(|doc| crate::freshness::Current::from_bytes(doc.text.as_bytes()))
+                    .filter(|content| content != &disk);
+                disk.hash(&mut fingerprint);
+                overlay.hash(&mut fingerprint);
             }
         }
         let changed = fingerprint.finish();

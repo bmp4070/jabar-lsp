@@ -151,6 +151,12 @@ pub(crate) enum Current {
     Unreadable,
 }
 
+impl Current {
+    pub(crate) fn from_bytes(bytes: &[u8]) -> Self {
+        Self::Present(Sha256::digest(bytes).to_vec())
+    }
+}
+
 /// State that lives for exactly one request, so a path is read and hashed at
 /// most once however many operations consult it.
 pub(crate) struct RequestScope<'a> {
@@ -182,7 +188,7 @@ pub(crate) fn digest(root: &Path, path: &str) -> Option<Vec<u8>> {
 
 fn read_current(root: &Path, path: &str) -> Current {
     match paths::workspace::read(root, path, paths::workspace::MAX_SOURCE_BYTES) {
-        Ok(bytes) => Current::Present(Sha256::digest(bytes).to_vec()),
+        Ok(bytes) => Current::from_bytes(&bytes),
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => Current::Missing,
         Err(_) => Current::Unreadable,
     }

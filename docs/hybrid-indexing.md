@@ -153,9 +153,16 @@ files into SQLite under `.jabar/index/native`. It reuses declarations by
 SHA-256 content hash and skips files above 8 MiB. After startup, a filesystem
 watch updates changed Java files and affected directories. Editor saves and
 `jabar reindex --file` ask the worker to read the saved file promptly. Unsaved
-buffers stay in the client session.
+buffers stay in the client session. Pending requests for the same file share
+one queue entry. The worker checks for priority requests between directory
+scan batches. On Linux it registers watches only for directories selected by
+the source walk.
 
-The worker audits the workspace after missed watch events and every 12 hours
+An incomplete walk keeps existing declarations for unseen paths, reports
+`native.error` and clears `native.initialScanComplete`. Recovery runs immediately
+on the first failure and waits at least 30 seconds between repeated attempts.
+The worker refreshes the affected subtree after a scoped rescan. It audits
+the workspace after unscoped event loss and every 12 hours
 while the watcher is available. If watch registration fails, it retries and
 audits every 10 minutes. `native.watching` reports source watch registration.
 `compilerWatching` reports compiler watch registration. The top-level
