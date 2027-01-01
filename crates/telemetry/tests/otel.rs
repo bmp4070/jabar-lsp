@@ -395,6 +395,13 @@ fn http_502_and_503() {
 }
 
 #[test]
+fn http_401_403_and_404() {
+    for code in [400, 401, 403, 404] {
+        failing(Reply::Status(code, vec![], b"sentinel auth detail".to_vec()), "http_4xx");
+    }
+}
+
+#[test]
 fn stalled_collector_times_out() {
     failing(Reply::Stall, "timeout");
 }
@@ -571,6 +578,30 @@ fn shutdown_during_a_stalled_export_is_bounded_and_idempotent() {
 }
 
 #[test]
+fn a_concurrent_second_shutdown_waits_for_the_first() {
+    // A signal arriving while an orderly exit is flushing must not cut the
+    // flush short: the second caller returns only when the first is done.
+    let c = Collector::start(vec![Reply::Stall]);
+    let p = Arc::new(pipeline(&c.url, &[(config::SIGNALS, "traces")]));
+    p.record(&every_outcome()[0]);
+    let started = Instant::now();
+    let first = {
+        let p = p.clone();
+        std::thread::spawn(move || {
+            p.shutdown();
+            started.elapsed()
+        })
+    };
+    std::thread::sleep(Duration::from_millis(200));
+    p.shutdown();
+    let second = started.elapsed();
+    let first = first.join().unwrap();
+    assert!(second + Duration::from_millis(20) >= first, "{second:?} < {first:?}");
+    assert!(second >= Duration::from_millis(1400) && second <= Duration::from_millis(2300));
+    assert_eq!(p.status().exporter.state, "stopped");
+}
+
+#[test]
 fn recording_after_shutdown_is_a_no_op() {
     let c = Collector::ok();
     let p = pipeline(&c.url, &[]);
@@ -607,9 +638,39 @@ fn status_before_any_export_is_not_healthy() {
         (Some("otlp"), Some("http/protobuf"), Some("test"))
     );
     assert_eq!(s.trace_ratio, Some(1.0));
+    assert!(!s.headers_configured && s.endpoint_source.is_none());
+    assert!(!serde_json::to_string(&s).unwrap().contains("endpointSource"));
     // Building the pipeline opens no connection.
     std::thread::sleep(Duration::from_millis(100));
     assert_eq!(c.connections(), 0);
+}
+
+#[test]
+fn otel_env_status_names_sources_never_urls_or_headers() {
+    let c = Collector::ok();
+    let traces = format!("{}/t", c.url);
+    let p = Pipeline::start(
+        parse(&[
+            (config::ENABLED, "1"),
+            (config::TARGET, "otel-env"),
+            ("OTEL_EXPORTER_OTLP_ENDPOINT", &c.url),
+            ("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT", &traces),
+            ("OTEL_EXPORTER_OTLP_HEADERS", "x-api-key=sentinel-otel-header-secret"),
+        ])
+        .unwrap(),
+    )
+    .unwrap();
+    let json = serde_json::to_value(p.status()).unwrap();
+    assert_eq!(json["target"], "otel-env");
+    assert_eq!(json["protocol"], "http/protobuf");
+    assert_eq!(
+        json["endpointSource"],
+        serde_json::json!({"traces": "signal", "metrics": "generic"})
+    );
+    assert_eq!(json["headersConfigured"], true);
+    let text = json.to_string();
+    assert!(!text.contains("127.0.0.1") && !text.contains("sentinel"), "{text}");
+    p.shutdown();
 }
 
 #[test]
@@ -653,6 +714,8 @@ const SENTINELS: &[&str] = &[
 ];
 
 const CHILD: &str = "JABAR_OTEL_TEST_CHILD_COLLECTOR";
+/// When set, the child expects export to be refused with this reason.
+const CHILD_EXPECT: &str = "JABAR_OTEL_TEST_CHILD_EXPECT";
 
 /// Runs the real process-wide path — `init_from_env`, `Telemetry::record`,
 /// `shutdown` — in a child process whose environment sets every standard
@@ -735,6 +798,136 @@ fn standard_otel_environment_is_ignored() {
     }
 }
 
+/// A child running [`process_wide_child`], with nothing telemetry-related
+/// inherited from this process and the decoys a careless exporter would
+/// follow: process-start trace context, service identity and proxies.
+fn otel_env_child(decoy: &Collector, env: &[(&str, String)]) -> std::process::ExitStatus {
+    let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+    command.args(["--exact", "process_wide_child", "--nocapture", "--test-threads=1"]);
+    for (key, _) in std::env::vars_os() {
+        let key = key.to_string_lossy();
+        if key.starts_with("OTEL_") || key.starts_with("JABAR_OTEL_") || key.ends_with("_PROXY") {
+            command.env_remove(&*key);
+        }
+    }
+    command
+        .env(CHILD, "1")
+        .env("JABAR_OTEL_ENABLED", "1")
+        .env("JABAR_OTEL_TARGET", "otel-env")
+        .env("JABAR_OTEL_TRACE_RATIO", "1.0")
+        .env("JABAR_OTEL_ENVIRONMENT", "test")
+        .env("OTEL_SERVICE_NAME", "sentinel-service-name")
+        .env("OTEL_RESOURCE_ATTRIBUTES", "host.name=sentinel-resource-attr,path=sentinel-env-value")
+        .env("TRACEPARENT", "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01")
+        .env("TRACESTATE", "vendor=sentinel-env-value")
+        .env("HTTPS_PROXY", &decoy.url)
+        .env("HTTP_PROXY", &decoy.url)
+        .env("ALL_PROXY", &decoy.url)
+        .env("NO_PROXY", "")
+        // Would sample nothing, but the explicit JABAR ratio takes precedence.
+        .env("OTEL_TRACES_SAMPLER", "always_off");
+    for (key, value) in env {
+        command.env(key, value);
+    }
+    command.status().unwrap()
+}
+
+/// Payloads carry only the fixed resource and no inherited trace context.
+fn assert_isolated(requests: &[Captured]) {
+    let mut spans = 0;
+    for r in requests {
+        for s in SENTINELS {
+            assert!(!contains(&r.body, s.as_bytes()), "payload contains {s}");
+        }
+        if r.path.ends_with("traces") {
+            for rs in ExportTraceServiceRequest::decode(&r.body[..]).unwrap().resource_spans {
+                assert_eq!(attrs(&rs.resource.unwrap().attributes), expected_resource());
+                for span in rs.scope_spans.into_iter().flat_map(|ss| ss.spans) {
+                    assert!(span.parent_span_id.is_empty() && span.trace_state.is_empty());
+                    assert_ne!(hex(&span.trace_id), "4bf92f3577b34da6a3ce929d0e0e4736");
+                    spans += 1;
+                }
+            }
+        } else {
+            for rm in ExportMetricsServiceRequest::decode(&r.body[..]).unwrap().resource_metrics {
+                assert_eq!(attrs(&rm.resource.unwrap().attributes), expected_resource());
+            }
+        }
+    }
+    assert_eq!(spans, every_outcome().len());
+}
+
+#[test]
+fn otel_env_uses_the_generic_endpoint_and_headers() {
+    let c = Collector::ok();
+    let decoy = Collector::ok();
+    let status = otel_env_child(
+        &decoy,
+        &[
+            ("OTEL_EXPORTER_OTLP_ENDPOINT", format!("{}/base/", c.url)),
+            ("OTEL_EXPORTER_OTLP_PROTOCOL", "http/protobuf".into()),
+            ("OTEL_EXPORTER_OTLP_HEADERS", "x-api-key=key%20one,x-shared=generic".into()),
+            ("OTEL_EXPORTER_OTLP_METRICS_HEADERS", "x-shared=metric".into()),
+        ],
+    );
+    assert!(status.success());
+    assert_eq!(decoy.connections(), 0, "a proxy was used");
+    let requests = c.requests();
+    let mut paths: Vec<_> = requests.iter().map(|r| r.path.as_str()).collect();
+    paths.sort();
+    paths.dedup();
+    assert_eq!(paths, ["/base/v1/metrics", "/base/v1/traces"]);
+    for r in &requests {
+        let shared = if r.path.ends_with("metrics") { "metric" } else { "generic" };
+        assert_eq!(r.headers.get("x-api-key").map(String::as_str), Some("key one"));
+        assert_eq!(r.headers.get("x-shared").map(String::as_str), Some(shared));
+    }
+    assert_isolated(&requests);
+}
+
+#[test]
+fn otel_env_signal_endpoints_are_used_exactly() {
+    let c = Collector::ok();
+    let decoy = Collector::ok();
+    let status = otel_env_child(
+        &decoy,
+        &[
+            ("OTEL_EXPORTER_OTLP_ENDPOINT", decoy.url.clone()),
+            ("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT", format!("{}/custom/traces", c.url)),
+            ("OTEL_EXPORTER_OTLP_METRICS_ENDPOINT", format!("{}/custom/metrics", c.url)),
+        ],
+    );
+    assert!(status.success());
+    assert_eq!(decoy.connections(), 0, "the generic endpoint or a proxy was used");
+    let requests = c.requests();
+    assert!(requests.iter().all(|r| r.path.starts_with("/custom/")), "{requests:?}");
+    assert!(requests.iter().any(|r| r.path == "/custom/traces"));
+    assert!(requests.iter().any(|r| r.path == "/custom/metrics"));
+    assert_isolated(&requests);
+}
+
+#[test]
+fn otel_env_rejects_a_jabar_endpoint_or_headers_file() {
+    let c = Collector::ok();
+    let decoy = Collector::ok();
+    for (key, value) in [
+        ("JABAR_OTEL_ENDPOINT", c.url.clone()),
+        ("JABAR_OTEL_HEADERS_FILE", "/nonexistent/headers.json".into()),
+    ] {
+        let status = otel_env_child(
+            &decoy,
+            &[
+                ("OTEL_EXPORTER_OTLP_ENDPOINT", c.url.clone()),
+                (key, value),
+                (CHILD_EXPECT, "otel_env_conflict".into()),
+            ],
+        );
+        assert!(status.success(), "{key}");
+    }
+    std::thread::sleep(Duration::from_millis(100));
+    assert_eq!((c.connections(), decoy.connections()), (0, 0));
+}
+
 fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
@@ -745,6 +938,13 @@ fn process_wide_child() {
         return;
     }
     let status = telemetry::otel::init_from_env();
+    if let Some(reason) = std::env::var_os(CHILD_EXPECT) {
+        assert!(!status.export_enabled && !status.configuration_valid, "{status:?}");
+        assert_eq!(status.reason.map(Reason::as_str), reason.to_str());
+        telemetry::Telemetry::new().record(every_outcome().remove(0));
+        telemetry::otel::shutdown();
+        return;
+    }
     assert!(status.export_enabled, "{status:?}");
     assert!(telemetry::otel::is_active());
     let t = telemetry::Telemetry::new();

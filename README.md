@@ -199,7 +199,14 @@ See `docs/configuration.md`. Everything is optional; the defaults work.
 Builds with `--features otel` can export query metrics and sampled spans over
 OTLP/HTTP when `JABAR_OTEL_ENABLED=1` is set. Only fixed codes, counts and
 durations leave the machine — never paths, symbols or source. Default builds
-contain no export code. See `docs/telemetry.md`.
+contain no export code. `JABAR_OTEL_TARGET` picks where the destination comes
+from: `otlp` (default) reads only `JABAR_OTEL_*` and ignores every standard
+`OTEL_EXPORTER_OTLP_*` variable; `otel-env` takes endpoint, headers, timeout
+and CA from those standard variables and rejects settings it cannot honour;
+`sfw` is reserved for a Salesforce Workspaces profile and fails closed. In
+Workspaces, do not use `otel-env` yet — it would reach the local sfw-collector
+and so both Honeycomb and Monitoring Cloud. Proxies are not supported yet. See
+`docs/telemetry.md`.
 
 ## Editors
 

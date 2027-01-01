@@ -3,7 +3,7 @@
 //! The OTLP exporter builds each request itself, and merges headers from
 //! `OTEL_EXPORTER_OTLP_*HEADERS` into it. This client therefore ignores the
 //! request's URL and headers entirely and sends only the body, to the URL and
-//! with the headers the Jabar configuration chose.
+//! with the headers [`super::config`] chose, whichever target chose them.
 //!
 //! It also owns failure handling. The SDK's own retries are disabled; after a
 //! failure every request is skipped until a cooldown expires, so a dead
@@ -32,6 +32,8 @@ pub enum ErrorKind {
     Timeout,
     Tls,
     Http429,
+    /// Any other 4xx: usually a wrong path, missing or rejected credentials.
+    Http4xx,
     Http5xx,
     InvalidResponse,
     QueueFull,
@@ -45,6 +47,7 @@ impl ErrorKind {
             ErrorKind::Timeout => "timeout",
             ErrorKind::Tls => "tls_error",
             ErrorKind::Http429 => "http_429",
+            ErrorKind::Http4xx => "http_4xx",
             ErrorKind::Http5xx => "http_5xx",
             ErrorKind::InvalidResponse => "invalid_response",
             ErrorKind::QueueFull => "queue_full",
@@ -54,18 +57,18 @@ impl ErrorKind {
 
     fn from_u8(v: u8) -> Option<ErrorKind> {
         use ErrorKind::*;
-        [
-            ConnectionRefused,
-            Timeout,
-            Tls,
-            Http429,
-            Http5xx,
-            InvalidResponse,
-            QueueFull,
-            ShutdownTimeout,
-        ]
-        .into_iter()
-        .find(|k| *k as u8 == v)
+        Some(match v {
+            1 => ConnectionRefused,
+            2 => Timeout,
+            3 => Tls,
+            4 => Http429,
+            5 => Http4xx,
+            6 => Http5xx,
+            7 => InvalidResponse,
+            8 => QueueFull,
+            9 => ShutdownTimeout,
+            _ => return None,
+        })
     }
 }
 
@@ -196,18 +199,32 @@ impl Diagnostics {
     fn failed(&self, kind: ErrorKind, retry_after: Option<Duration>) {
         self.failed.fetch_add(1, Ordering::Relaxed);
         self.note_error(kind);
+        self.set_state(STATE_BACKOFF);
+        // Both signals share one cooldown. Only the first failure of an
+        // outage escalates it; another export that was already in flight
+        // fails into the same cooldown instead of doubling it.
+        let now = self.now_ms();
+        let until = self.cooldown_until.load(Ordering::Relaxed);
+        if now < until {
+            return;
+        }
         let step = match self.cooldown.load(Ordering::Relaxed) {
             0 => COOLDOWN_INITIAL,
             ms => (Duration::from_millis(ms) * 2).min(COOLDOWN_MAX),
         };
-        self.cooldown.store(step.as_millis() as u64, Ordering::Relaxed);
         // A server-requested delay replaces the backoff, within the same cap.
         let wait = match retry_after {
             Some(d) => d.min(COOLDOWN_MAX),
             None => self.jitter(step),
         };
-        self.cooldown_until.store(self.now_ms() + wait.as_millis() as u64, Ordering::Relaxed);
-        self.set_state(STATE_BACKOFF);
+        let next = now + wait.as_millis() as u64;
+        if self
+            .cooldown_until
+            .compare_exchange(until, next, Ordering::Relaxed, Ordering::Relaxed)
+            .is_ok()
+        {
+            self.cooldown.store(step.as_millis() as u64, Ordering::Relaxed);
+        }
     }
 
     /// `d` scaled by a factor in [0.8, 1.2).
@@ -227,13 +244,12 @@ impl Diagnostics {
 /// The blocking OTLP/HTTP client. Shared by the trace and metric exporters.
 pub struct Transport {
     agent: ureq::Agent,
-    headers: Headers,
     diag: Arc<Diagnostics>,
 }
 
 impl std::fmt::Debug for Transport {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Transport").field("headers", &self.headers).finish_non_exhaustive()
+        f.debug_struct("Transport").finish_non_exhaustive()
     }
 }
 
@@ -263,13 +279,14 @@ impl Transport {
             .timeout_global(Some(HTTP_TIMEOUT))
             .build()
             .new_agent();
-        Transport { agent, headers: config.headers.clone(), diag }
+        Transport { agent, diag }
     }
 
     /// Sends one OTLP body to `url`.
     fn post(
         &self,
         url: &str,
+        headers: &Headers,
         body: &[u8],
         timeout: Duration,
     ) -> Result<(), (ErrorKind, Option<Duration>)> {
@@ -280,7 +297,7 @@ impl Transport {
             .timeout_global(Some(timeout))
             .build()
             .content_type("application/x-protobuf");
-        for (name, value) in &self.headers.0 {
+        for (name, value) in &headers.0 {
             request = request.header(name, value);
         }
         let mut response = request.send(body).map_err(|e| (classify(&e), None))?;
@@ -297,14 +314,22 @@ impl Transport {
         match status {
             200..=299 if body.is_ok() => Ok(()),
             429 => Err((ErrorKind::Http429, retry_after)),
+            400..=499 => Err((ErrorKind::Http4xx, None)),
             500..=599 => Err((ErrorKind::Http5xx, retry_after)),
             _ => Err((ErrorKind::InvalidResponse, None)),
         }
     }
 
-    fn send(&self, url: &str, body: &[u8]) -> Result<(), HttpError> {
+    /// Sends one body, taking at most `limit` and never past the deadline.
+    fn send(
+        &self,
+        url: &str,
+        headers: &Headers,
+        limit: Duration,
+        body: &[u8],
+    ) -> Result<(), HttpError> {
         let timeout = match self.diag.admit() {
-            Ok(timeout) => timeout,
+            Ok(timeout) => timeout.min(limit),
             Err(skip) => {
                 self.diag.note_dropped(1);
                 if skip == Skip::Deadline {
@@ -313,7 +338,7 @@ impl Transport {
                 return Err("export skipped".into());
             }
         };
-        match self.post(url, body, timeout) {
+        match self.post(url, headers, body, timeout) {
             Ok(()) => {
                 self.diag.succeeded();
                 Ok(())
@@ -341,11 +366,13 @@ fn classify(error: &ureq::Error) -> ErrorKind {
     }
 }
 
-/// One signal's view of the shared transport: a fixed URL.
+/// One signal's view of the shared transport: its URL, headers and timeout.
 #[derive(Debug, Clone)]
 pub struct SignalClient {
     pub transport: Arc<Transport>,
     pub url: Arc<str>,
+    pub headers: Arc<Headers>,
+    pub timeout: Duration,
 }
 
 #[async_trait::async_trait]
@@ -354,7 +381,7 @@ impl HttpClient for SignalClient {
         // The request's URI and headers are deliberately ignored; see the
         // module docs. This blocks the calling SDK worker thread, which is
         // what the thread-based batch processor and periodic reader expect.
-        self.transport.send(&self.url, request.body())?;
+        self.transport.send(&self.url, &self.headers, self.timeout, request.body())?;
         Ok(Response::builder().status(200).body(Bytes::new())?)
     }
 }
@@ -371,6 +398,8 @@ mod tests {
         let first = d.cooldown_until.load(Ordering::Relaxed);
         assert!((24_000..=36_000).contains(&first), "{first}");
         for _ in 0..10 {
+            // Each failure after the cooldown expired escalates it.
+            d.cooldown_until.store(0, Ordering::Relaxed);
             d.failed(ErrorKind::Http5xx, None);
         }
         assert_eq!(d.cooldown.load(Ordering::Relaxed), 120_000);
@@ -382,6 +411,37 @@ mod tests {
         d.succeeded();
         assert_eq!(d.status().state, "healthy");
         assert!(d.admit().is_ok());
+    }
+
+    #[test]
+    fn concurrent_failures_of_one_outage_escalate_once() {
+        let d = Diagnostics::new();
+        d.failed(ErrorKind::ConnectionRefused, None);
+        let until = d.cooldown_until.load(Ordering::Relaxed);
+        // The other signal's export, already in flight, fails too.
+        d.failed(ErrorKind::ConnectionRefused, None);
+        assert_eq!(d.cooldown.load(Ordering::Relaxed), 30_000);
+        assert_eq!(d.cooldown_until.load(Ordering::Relaxed), until);
+        assert_eq!(d.status().failed, 2);
+    }
+
+    #[test]
+    fn error_codes_round_trip() {
+        use ErrorKind::*;
+        for kind in [
+            ConnectionRefused,
+            Timeout,
+            Tls,
+            Http429,
+            Http4xx,
+            Http5xx,
+            InvalidResponse,
+            QueueFull,
+            ShutdownTimeout,
+        ] {
+            assert_eq!(ErrorKind::from_u8(kind as u8), Some(kind));
+        }
+        assert_eq!(ErrorKind::from_u8(0), None);
     }
 
     #[test]

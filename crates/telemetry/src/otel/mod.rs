@@ -1,8 +1,9 @@
 //! Optional OpenTelemetry export of query timings.
 //!
 //! Compiled only with the `otel` feature and, even then, inert until
-//! `JABAR_OTEL_ENABLED=1`. Standard `OTEL_*` variables never turn it on; the
-//! only one honoured is `OTEL_SDK_DISABLED=true`, as a kill switch.
+//! `JABAR_OTEL_ENABLED=1`. Standard `OTEL_*` variables never turn it on.
+//! `OTEL_SDK_DISABLED=true` is always a kill switch; the exporter variables
+//! are read only with `JABAR_OTEL_TARGET=otel-env` (see [`config`]).
 //!
 //! What may leave the process is fixed by [`attributes`]: an operation name, an
 //! outcome, a freshness flag, a result count and a duration, all drawn from
@@ -42,6 +43,18 @@ pub enum Reason {
     InvalidHeadersFile,
     UnsupportedTarget,
     WorkspacesProfileUnavailable,
+    /// `otel-env` found no `OTEL_EXPORTER_OTLP_*ENDPOINT` for a signal.
+    OtelEnvEndpointMissing,
+    /// `otel-env` combined with `JABAR_OTEL_ENDPOINT`, `JABAR_OTEL_HEADERS_FILE`,
+    /// or a CA set both ways.
+    OtelEnvConflict,
+    UnsupportedProtocol,
+    UnsupportedCompression,
+    UnsupportedClientCertificate,
+    InvalidTimeout,
+    InvalidSampler,
+    /// `OTEL_EXPORTER_OTLP_*HEADERS` could not be parsed or validated.
+    InvalidHeaders,
     /// The SDK could not be built. Should not happen with a valid config.
     ExporterUnavailable,
 }
@@ -61,6 +74,14 @@ impl Reason {
             Reason::InvalidHeadersFile => "invalid_headers_file",
             Reason::UnsupportedTarget => "unsupported_target",
             Reason::WorkspacesProfileUnavailable => "workspaces_profile_unavailable",
+            Reason::OtelEnvEndpointMissing => "otel_env_endpoint_missing",
+            Reason::OtelEnvConflict => "otel_env_conflict",
+            Reason::UnsupportedProtocol => "unsupported_protocol",
+            Reason::UnsupportedCompression => "unsupported_compression",
+            Reason::UnsupportedClientCertificate => "unsupported_client_certificate",
+            Reason::InvalidTimeout => "invalid_timeout",
+            Reason::InvalidSampler => "invalid_sampler",
+            Reason::InvalidHeaders => "invalid_headers",
             Reason::ExporterUnavailable => "exporter_unavailable",
         }
     }
@@ -92,13 +113,27 @@ pub struct Status {
     pub export_enabled: bool,
     pub configuration_valid: bool,
     pub reason: Option<Reason>,
+    /// `otlp` or `otel-env`.
     pub target: Option<&'static str>,
+    /// With `otel-env`: per signal, whether its URL came from the
+    /// signal-specific variable or the generic one. Never the URL itself.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub endpoint_source: Option<EndpointSource>,
+    /// Whether any extra request headers are configured. Never their values.
+    pub headers_configured: bool,
     pub protocol: Option<&'static str>,
     pub environment: Option<&'static str>,
     pub metrics_enabled: bool,
     pub traces_enabled: bool,
     pub trace_ratio: Option<f64>,
     pub exporter: ExporterStatus,
+}
+
+/// `signal` or `generic` for each enabled signal.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct EndpointSource {
+    pub traces: Option<&'static str>,
+    pub metrics: Option<&'static str>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -116,7 +151,8 @@ pub struct ExporterStatus {
     /// Export requests that were attempted and failed.
     pub failed: u64,
     /// One of `connection_refused`, `timeout`, `tls_error`, `http_429`,
-    /// `http_5xx`, `invalid_response`, `queue_full`, `shutdown_timeout`.
+    /// `http_4xx`, `http_5xx`, `invalid_response`, `queue_full`,
+    /// `shutdown_timeout`.
     pub last_error: Option<&'static str>,
     /// Unix seconds of `last_error`.
     pub last_error_at: Option<u64>,
@@ -132,6 +168,8 @@ impl Status {
             configuration_valid: !reason.is_invalid_configuration(),
             reason: Some(reason),
             target: None,
+            endpoint_source: None,
+            headers_configured: false,
             protocol: None,
             environment: None,
             metrics_enabled: false,

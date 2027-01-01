@@ -29,13 +29,13 @@ extern "C" fn on_signal(signal: libc::c_int) {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 unsafe fn errno_location() -> *mut libc::c_int {
     // SAFETY: always valid for the calling thread.
     unsafe { libc::__errno_location() }
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(any(target_os = "macos", target_os = "ios", target_os = "freebsd"))]
 unsafe fn errno_location() -> *mut libc::c_int {
     // SAFETY: always valid for the calling thread.
     unsafe { libc::__error() }
@@ -52,6 +52,13 @@ pub(crate) fn install() {
         // pipe out of build tools the daemon spawns.
         unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) };
     }
+    // SAFETY: as above. The handler must never block: once the reader has
+    // taken the first byte nobody drains the pipe, and a burst of signals
+    // would otherwise fill it and stall whichever thread received one.
+    unsafe {
+        let flags = libc::fcntl(fds[1], libc::F_GETFL);
+        libc::fcntl(fds[1], libc::F_SETFL, flags | libc::O_NONBLOCK);
+    }
     // SAFETY: fds[0] is an open descriptor owned by nothing else.
     let mut reader = unsafe { File::from_raw_fd(fds[0]) };
     let spawned = std::thread::Builder::new().name("jabar-otel-signal".into()).spawn(move || {
@@ -60,6 +67,8 @@ pub(crate) fn install() {
             return;
         }
         let signal = libc::c_int::from(byte[0]);
+        // Waits for a shutdown already running on another path, so the flush
+        // it started is not cut short by the re-raise below.
         crate::stop_telemetry_export();
         // SAFETY: restoring the default action and raising the signal again
         // is the documented way to terminate "as if" unhandled.

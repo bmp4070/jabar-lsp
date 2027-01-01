@@ -19,7 +19,7 @@ use opentelemetry_sdk::trace::{
 };
 
 use super::config::Config;
-use super::exporter::{Diagnostics, ErrorKind, HTTP_TIMEOUT, SignalClient, Transport};
+use super::exporter::{Diagnostics, ErrorKind, SignalClient, Transport};
 use super::{Reason, Status, attributes};
 use crate::{Outcome, QueryRecord};
 
@@ -32,7 +32,8 @@ const SHUTDOWN_BUDGET: Duration = Duration::from_millis(2000);
 /// stay far below the 8 MiB memory budget; the limits make that a bound
 /// rather than an observation.
 const SPAN_ATTRIBUTES: u32 = 8;
-const RESPONSE_BODY_LIMIT: usize = 4 * 1024 * 1024;
+/// A larger encoded batch is refused by the SDK before it reaches the transport.
+const MAX_REQUEST_BODY_BYTES: usize = 4 * 1024 * 1024;
 const SCOPE: &str = "jabar-lsp";
 
 /// Seconds, following the OpenTelemetry convention for durations.
@@ -69,20 +70,26 @@ impl Pipeline {
                 .with_http_client(SignalClient {
                     transport: transport.clone(),
                     url: config.endpoint.traces.as_str().into(),
+                    headers: Arc::new(config.headers.traces.clone()),
+                    timeout: config.timeout.traces,
                 })
                 .with_endpoint(config.endpoint.traces.clone())
                 .with_protocol(Protocol::HttpBinary)
-                .with_timeout(HTTP_TIMEOUT)
+                .with_timeout(config.timeout.traces)
                 .with_retry_policy(RetryPolicy::disabled())
-                .with_max_request_body_size(RESPONSE_BODY_LIMIT)
+                .with_max_request_body_size(MAX_REQUEST_BODY_BYTES)
                 .build()
                 .map_err(|_| Reason::ExporterUnavailable)?;
+            // The gate admits at most SPAN_QUEUE spans that have not reached the
+            // exporter, and the SDK's span channel only ever holds a subset of
+            // those, so the channel cannot fill. The headroom makes that hold
+            // with margin; control messages use a separate channel.
             let pending = Arc::new(AtomicUsize::new(0));
             let batch =
                 BatchSpanProcessor::builder(Counted { inner: exporter, pending: pending.clone() })
                     .with_batch_config(
                         BatchConfigBuilder::default()
-                            .with_max_queue_size(SPAN_QUEUE)
+                            .with_max_queue_size(SPAN_QUEUE + SPAN_BATCH)
                             .with_max_export_batch_size(SPAN_BATCH)
                             .with_scheduled_delay(SPAN_DELAY)
                             .build(),
@@ -112,12 +119,14 @@ impl Pipeline {
                 .with_http_client(SignalClient {
                     transport: transport.clone(),
                     url: config.endpoint.metrics.as_str().into(),
+                    headers: Arc::new(config.headers.metrics.clone()),
+                    timeout: config.timeout.metrics,
                 })
                 .with_endpoint(config.endpoint.metrics.clone())
                 .with_protocol(Protocol::HttpBinary)
-                .with_timeout(HTTP_TIMEOUT)
+                .with_timeout(config.timeout.metrics)
                 .with_retry_policy(RetryPolicy::disabled())
-                .with_max_request_body_size(RESPONSE_BODY_LIMIT)
+                .with_max_request_body_size(MAX_REQUEST_BODY_BYTES)
                 .with_temporality(Temporality::Cumulative)
                 .build()
                 .map_err(|_| Reason::ExporterUnavailable)?;
@@ -142,7 +151,10 @@ impl Pipeline {
             export_enabled: true,
             configuration_valid: true,
             reason: None,
-            target: Some("otlp"),
+            target: Some(config.target.as_str()),
+            endpoint_source: config.endpoint.source,
+            headers_configured: (config.traces && !config.headers.traces.0.is_empty())
+                || (config.metrics && !config.headers.metrics.0.is_empty()),
             protocol: Some("http/protobuf"),
             environment: Some(config.environment.as_str()),
             metrics_enabled: config.metrics,
@@ -196,9 +208,12 @@ impl Pipeline {
     /// The SDK's own shutdown waits are longer than that, so it runs on a
     /// separate thread that is abandoned at the deadline; the transport
     /// refuses to start requests after it, so the thread finishes shortly
-    /// after even then. Idempotent.
+    /// after even then. Idempotent: a concurrent second caller (a signal
+    /// arriving during an orderly exit) waits for the first to finish, so the
+    /// flush is never cut short by the other path.
     pub fn shutdown(&self) {
-        let Some((tracer, meter)) = self.providers.lock().unwrap().take() else {
+        let mut providers = self.providers.lock().unwrap_or_else(|e| e.into_inner());
+        let Some((tracer, meter)) = providers.take() else {
             return;
         };
         self.diag.begin_shutdown(SHUTDOWN_BUDGET);

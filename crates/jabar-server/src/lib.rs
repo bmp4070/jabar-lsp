@@ -13,7 +13,16 @@ mod freshness;
 pub mod handlers;
 mod index_cache;
 pub mod line_index;
-#[cfg(all(unix, feature = "otel"))]
+#[cfg(all(
+    feature = "otel",
+    any(
+        target_os = "linux",
+        target_os = "android",
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd"
+    )
+))]
 mod otel_signals;
 #[cfg(feature = "native-semantic")]
 mod semantic;
@@ -60,8 +69,9 @@ pub fn init_tracing() {
 /// the daemon), if compiled in and enabled. Call once, after
 /// [`init_tracing`]. Pair with [`stop_telemetry_export`] on every exit path.
 ///
-/// When export is running, SIGTERM and SIGINT first flush for at most two
-/// seconds and then terminate as they would have.
+/// When export is running on Linux, Android, macOS, iOS or FreeBSD, SIGTERM
+/// and SIGINT first flush for at most two seconds and then terminate as they
+/// would have. Elsewhere they terminate without the flush.
 pub fn start_telemetry_export() {
     let status = telemetry::otel::init_from_env();
     // Only the fixed reason code: never the rejected value.
@@ -70,7 +80,16 @@ pub fn start_telemetry_export() {
         reason = status.reason.map(telemetry::otel::Reason::as_str),
         "opentelemetry"
     );
-    #[cfg(all(unix, feature = "otel"))]
+    #[cfg(all(
+        feature = "otel",
+        any(
+            target_os = "linux",
+            target_os = "android",
+            target_os = "macos",
+            target_os = "ios",
+            target_os = "freebsd"
+        )
+    ))]
     if status.export_enabled {
         otel_signals::install();
     }
