@@ -194,6 +194,13 @@ from `editors/vscode/` as a development extension.
 
 See `docs/configuration.md`. Everything is optional; the defaults work.
 
+### Telemetry export
+
+Builds with `--features otel` can export query metrics and sampled spans over
+OTLP/HTTP when `JABAR_OTEL_ENABLED=1` is set. Only fixed codes, counts and
+durations leave the machine — never paths, symbols or source. Default builds
+contain no export code. See `docs/telemetry.md`.
+
 ## Editors
 
 `editors/claude-code/` registers jabar as Claude Code's Java language server —
