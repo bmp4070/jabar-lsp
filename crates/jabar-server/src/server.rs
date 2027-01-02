@@ -3333,6 +3333,7 @@ impl Server {
             vfs_revision: self.vfs.revision().as_u64(),
             pending_changes: self.vfs.has_pending_changes(),
             health: self.state.telemetry.health(),
+            telemetry: telemetry::otel::status(),
         }
     }
 
@@ -3411,6 +3412,8 @@ pub struct Status {
     /// these after every edit because no database consumes them yet.
     pub pending_changes: bool,
     pub health: telemetry::Health,
+    /// OpenTelemetry export state. Counters and fixed codes only.
+    pub telemetry: telemetry::otel::Status,
 }
 
 #[cfg(test)]

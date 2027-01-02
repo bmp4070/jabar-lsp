@@ -6,11 +6,45 @@ rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
 
+[features]
+# OpenTelemetry export. Off by default; even when compiled, nothing is sent
+# unless JABAR_OTEL_ENABLED is set. See docs/telemetry.md.
+otel = [
+    "dep:opentelemetry",
+    "dep:opentelemetry_sdk",
+    "dep:opentelemetry-otlp",
+    "dep:opentelemetry-http",
+    "dep:async-trait",
+    "dep:bytes",
+    "dep:http",
+    "dep:rustls",
+    "dep:ureq",
+    "dep:libc",
+]
+
 [dependencies]
 rustc-hash.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tracing.workspace = true
+
+opentelemetry = { workspace = true, optional = true }
+opentelemetry_sdk = { workspace = true, optional = true }
+opentelemetry-otlp = { workspace = true, optional = true }
+opentelemetry-http = { workspace = true, optional = true }
+async-trait = { workspace = true, optional = true }
+bytes = { workspace = true, optional = true }
+http = { workspace = true, optional = true }
+rustls = { workspace = true, optional = true }
+ureq = { workspace = true, optional = true }
+
+[target.'cfg(unix)'.dependencies]
+libc = { version = "0.2", optional = true }
+
+[dev-dependencies]
+opentelemetry-proto.workspace = true
+prost.workspace = true
+tempfile = "3.24.0"
 
 [lints]
 workspace = true

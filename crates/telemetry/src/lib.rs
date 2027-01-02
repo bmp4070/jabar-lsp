@@ -28,6 +28,13 @@
 //! `tracing` events are the opposite: they carry enough context to debug with,
 //! which is exactly what makes them unsafe to ship anywhere. Keep that boundary
 //! if this ever grows a reporting endpoint.
+//!
+//! The optional [`otel`] module is that endpoint. It is compiled only with
+//! the `otel` feature, is off unless explicitly enabled, and exports only the
+//! enum-derived fields listed in its `attributes` module — never the contents
+//! of the `tracing` events.
+
+pub mod otel;
 
 use std::fmt;
 use std::sync::Mutex;
@@ -425,6 +432,7 @@ impl Telemetry {
 
     /// Records a completed operation.
     pub fn record(&self, record: QueryRecord) {
+        otel::record(&record);
         let micros = record.duration.as_micros().min(u32::MAX as u128) as u32;
 
         // Emitted before aggregating so the raw stream is available under

@@ -506,6 +506,22 @@ fn status_reports_a_healthy_server() {
 }
 
 #[test]
+fn status_reports_telemetry_export_off_by_default() {
+    let mut harness = Harness::start(None, utf8_client());
+    let telemetry = harness.status()["telemetry"].clone();
+    let compiled = cfg!(feature = "otel");
+    let reason = if compiled { "disabled" } else { "feature_not_compiled" };
+    assert_eq!(telemetry["compiled"], json!(compiled));
+    assert_eq!(telemetry["enabled"], json!(false));
+    assert_eq!(telemetry["exportEnabled"], json!(false));
+    assert_eq!(telemetry["configurationValid"], json!(true));
+    assert_eq!(telemetry["reason"], json!(reason));
+    assert_eq!(telemetry["exporter"]["state"], json!("disabled"));
+    assert_eq!(telemetry["exporter"]["exported"], json!(0));
+    harness.shutdown();
+}
+
+#[test]
 fn reference_pages_preserve_ranking_and_expire_on_reload() {
     let temp = tempfile::tempdir().unwrap();
     std::fs::create_dir(temp.path().join("src")).unwrap();

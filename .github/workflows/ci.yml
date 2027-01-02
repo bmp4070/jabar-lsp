@@ -32,6 +32,37 @@ jobs:
       - name: Test installer
         run: scripts/test-install.sh
 
+  otel:
+    name: Rust (OpenTelemetry feature)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: bazelbuild/setup-bazelisk@b39c379c82683a5f25d34f0d062761f62693e0b2 # v3
+      - uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master 2026-09-23
+        with:
+          toolchain: 1.97.1
+          components: clippy
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
+      - name: Lint
+        run: cargo clippy --workspace --all-targets --locked --features jabar-server/otel -- -D warnings
+      - name: Check dependency boundary
+        run: |
+          # The default build carries no OpenTelemetry code at all, and the
+          # feature build pulls in no async runtime, gRPC stack or aws-lc.
+          if cargo tree -p jabar-server -e normal -i opentelemetry >/dev/null 2>&1; then
+            echo "opentelemetry is in the default build"; exit 1
+          fi
+          for crate in tokio tonic hyper reqwest aws-lc-rs aws-lc-sys; do
+            if cargo tree -p jabar-server --features otel -e normal -i "$crate" >/dev/null 2>&1; then
+              echo "$crate is in the otel build"; exit 1
+            fi
+          done
+      - name: Prepare Bazel fixture
+        working-directory: fixtures/megarepo
+        run: bazel build //... --noshow_progress
+      - name: Test
+        run: cargo test --workspace --locked --features jabar-server/otel
+
   disk-index:
     name: Disk index prototype
     runs-on: ubuntu-24.04
